@@ -94,20 +94,18 @@ const nextConfig = withSerwist(
     withMDX({
       output: CI ? 'standalone' : undefined,
       pageExtensions: ['ts', 'tsx', 'js', 'jsx', 'md', 'mdx'],
-      transpilePackages: [
-        '@sentry/browser',
-        '@sentry/nextjs',
-        '@serwist/next',
-        'idea-react',
-        'iterable-observer',
-        'koajax',
-        'mobx-github',
-        'mobx-i18n',
-        'mobx-restful',
-        'mobx-restful-table',
-        'react-bootstrap-editor',
-        'web-utility',
-      ],
+      transpilePackages: ['@serwist/next', 'idea-react', 'marked'],
+      outputFileTracingIncludes: {
+        '/*': [
+          // Bootstrap exports redirect js/src/*.js to js/dist/*.js at runtime.
+          './node_modules/.pnpm/bootstrap@*/node_modules/bootstrap/js/dist/**/*.js',
+          './node_modules/.pnpm/node_modules/@floating-ui/{core,dom,utils}/**/*',
+          './node_modules/.pnpm/node_modules/vanilla-calendar-pro/**/*',
+          './node_modules/.pnpm/node_modules/@swc/helpers/**/*',
+          './node_modules/.pnpm/node_modules/@shikijs/{langs,themes}/**/*',
+          './node_modules/.pnpm/node_modules/@sentry/conventions/**/*',
+        ],
+      },
       webpack,
       rewrites,
     }),
