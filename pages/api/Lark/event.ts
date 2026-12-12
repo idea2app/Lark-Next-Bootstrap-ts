@@ -12,7 +12,7 @@ import {
   BitableSynchronizer,
   createLarkRecordReader,
 } from '../../../lib/BitableSync';
-import { CloudBaseClient } from '../../../lib/CloudBase';
+import { createDatabaseClient } from '../../../lib/DatabaseClient';
 import type { BitableSchema } from '../../../shared/BitableSchema';
 
 export const config = { api: { bodyParser: false } };
@@ -399,7 +399,7 @@ export function createLarkEventHandler(
 /**
  * LARK_EVENT_CONFIG: {"appId":"...","tenantKey":"..."}.
  * Also set LARK_EVENT_ENCRYPT_KEY, LARK_EVENT_VERIFICATION_TOKEN,
- * CLOUDBASE_ENV_ID, CLOUDBASE_API_KEY and BITABLE_DATABASE_CONFIG.tables.
+ * a database provider and BITABLE_DATABASE_CONFIG.tables.
  * Configure the same Encrypt Key in Lark; no plaintext-only fallback exists.
  */
 async function configuredOptions(): Promise<LarkEventOptions | null> {
@@ -408,16 +408,12 @@ async function configuredOptions(): Promise<LarkEventOptions | null> {
     LARK_EVENT_ENCRYPT_KEY,
     LARK_EVENT_VERIFICATION_TOKEN,
     BITABLE_DATABASE_CONFIG,
-    CLOUDBASE_ENV_ID,
-    CLOUDBASE_API_KEY,
   } = process.env;
   if (
     !LARK_EVENT_CONFIG ||
     !LARK_EVENT_ENCRYPT_KEY ||
     !LARK_EVENT_VERIFICATION_TOKEN ||
-    !BITABLE_DATABASE_CONFIG ||
-    !CLOUDBASE_ENV_ID ||
-    !CLOUDBASE_API_KEY
+    !BITABLE_DATABASE_CONFIG
   )
     return null;
 
@@ -431,10 +427,7 @@ async function configuredOptions(): Promise<LarkEventOptions | null> {
   )
     throw new EventError(503);
   const tables = tablesOf(databaseConfig.tables),
-    database = new CloudBaseClient({
-      envId: CLOUDBASE_ENV_ID,
-      apiKey: CLOUDBASE_API_KEY,
-    });
+    database = createDatabaseClient();
 
   return {
     encryptKey: LARK_EVENT_ENCRYPT_KEY,

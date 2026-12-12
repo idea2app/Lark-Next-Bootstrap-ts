@@ -74,8 +74,8 @@ function parseFilter(query: NextApiRequest['query']): EditHistoryFilter {
  * The resolver receives verified claims and supplies a trusted principal,
  * schema and authorizer. The default uses the configured database policy.
  * Access to a record also grants its history, including previous field values.
- * Default configuration requires JWT_SECRET, CLOUDBASE_ENV_ID,
- * CLOUDBASE_API_KEY and BITABLE_DATABASE_CONFIG with explicit table grants.
+ * Default configuration requires JWT_SECRET, a database provider and
+ * BITABLE_DATABASE_CONFIG with explicit table grants.
  * Record authorization relies on the synchronized database: applications must
  * maintain sufficiently fresh records and authorization data for their policy.
  */

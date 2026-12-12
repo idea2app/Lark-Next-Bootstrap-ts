@@ -9,7 +9,11 @@ import type {
   DatabaseQuery,
   DatabaseRecord,
 } from '../shared/Database';
-import { CloudBaseClient } from './CloudBase';
+import {
+  checkedDatabaseResult,
+  createDatabaseClient,
+  type DatabaseClient,
+} from './DatabaseClient';
 
 export type DatabaseScope =
   | { all: true; equal?: never }
@@ -21,7 +25,7 @@ export type QueryAuthorizer = (
 ) => DatabaseScope | null | Promise<DatabaseScope | null>;
 
 export interface DatabaseAccess {
-  database: CloudBaseClient;
+  database: DatabaseClient;
   schema: BitableSchema;
   principal: DatabasePrincipal;
   authorize: QueryAuthorizer;
@@ -53,9 +57,6 @@ export function createConfiguredDatabaseAccess(
 ): DatabaseAccess | null {
   const config = process.env.BITABLE_DATABASE_CONFIG;
   if (!config) return null;
-  const { CLOUDBASE_ENV_ID, CLOUDBASE_API_KEY } = process.env;
-  if (!CLOUDBASE_ENV_ID || !CLOUDBASE_API_KEY)
-    throw new Error('Missing CloudBase configuration');
   const data: unknown = JSON.parse(config);
   if (
     !isObject(data) ||
@@ -133,10 +134,7 @@ export function createConfiguredDatabaseAccess(
   if (typeof id !== 'string' || !id) return null;
 
   return {
-    database: new CloudBaseClient({
-      envId: CLOUDBASE_ENV_ID,
-      apiKey: CLOUDBASE_API_KEY,
-    }),
+    database: createDatabaseClient(),
     schema,
     principal: { id, claims },
     authorize: (principal, table) => {
@@ -202,7 +200,7 @@ const quoted = (value: string) => `"${value.replace(/[\\"]/g, '\\$&')}"`;
 
 function recordOf(row: StoredRecord): DatabaseRecord {
   if (!row || typeof row.record_id !== 'string' || !row.fields || !row.metadata)
-    throw new Error('Invalid CloudBase record');
+    throw new Error('Invalid database record');
 
   return {
     ...row.metadata,
@@ -221,17 +219,12 @@ async function prepare(tableId: string, access: DatabaseAccess) {
     throw new DatabaseError('Database access denied', 403);
   const scope = await access.authorize(access.principal, table);
   if (!scope) throw new DatabaseError('Database access denied', 403);
-  const params = new URLSearchParams({
-    select: 'record_id,fields,metadata',
-    table_id: `eq.${table.id}`,
-    file_token: `eq.${table.fileToken}`,
-    deleted: 'eq.false',
-  });
+  let predicates: string[] = [];
   if (scope.all !== true) {
     const conditions = entries(scope.equal);
     if (!conditions.length)
       throw new DatabaseError('Database access denied', 403);
-    const predicates = conditions.map(([field, value]) => {
+    predicates = conditions.map(([field, value]) => {
       if (
         typeof value !== 'string' ||
         !value ||
@@ -245,10 +238,9 @@ async function prepare(tableId: string, access: DatabaseAccess) {
 
       return `${column(field, table)}.eq.${quoted(value)}`;
     });
-    params.set('and', `(${predicates.join(',')})`);
   }
 
-  return { table, params };
+  return { table, predicates };
 }
 
 export async function queryBitableDatabase(
@@ -256,7 +248,7 @@ export async function queryBitableDatabase(
   query: DatabaseQuery,
   access: DatabaseAccess,
 ) {
-  const { table, params } = await prepare(tableId, access);
+  const { table, predicates } = await prepare(tableId, access);
   const { page = 1, size = 10, filter = {}, sort = {} } = query;
   if (
     !Number.isSafeInteger(page) ||
@@ -264,49 +256,53 @@ export async function queryBitableDatabase(
     !Number.isSafeInteger(size) ||
     size < 1 ||
     size > 100 ||
-    !Number.isSafeInteger((page - 1) * size)
+    !Number.isSafeInteger(page * size - 1)
   )
     throw new DatabaseError('Invalid pagination', 400);
   if (entries(filter).some(([key]) => !['all', 'any', 'equal'].includes(key)))
     throw new DatabaseError('Invalid filter', 400);
+  let request = access.database
+    .from('bitable_records')
+    .select('record_id,fields,metadata', { count: 'exact' })
+    .eq('table_id', table.id)
+    .eq('file_token', table.fileToken)
+    .eq('deleted', false);
   for (const [field, value] of entries(filter.all))
     for (const item of Array.isArray(value) ? value : [value])
-      params.append(column(field, table), `ilike.${like(scalar(item))}`);
+      request = request.ilike(column(field, table), like(scalar(item)));
   for (const [field, value] of entries(filter.equal))
     for (const item of Array.isArray(value) ? value : [value])
-      params.append(column(field, table), `eq.${scalar(item)}`);
+      request = request.eq(column(field, table), scalar(item));
   const alternatives = entries(filter.any).flatMap(([field, value]) =>
     (Array.isArray(value) ? value : [value]).map(
       item => `${column(field, table)}.ilike.${quoted(like(scalar(item)))}`,
     ),
   );
-  if (alternatives.length) params.set('or', `(${alternatives.join(',')})`);
-  const order = entries(sort).map(([field, direction]) => {
+  if (predicates.length)
+    request = request.or(
+      `and(${[...predicates, ...(alternatives.length ? [`or(${alternatives.join(',')})`] : [])].join(',')})`,
+    );
+  else if (alternatives.length) request = request.or(alternatives.join(','));
+  for (const [field, direction] of entries(sort)) {
     if (direction !== 'ASC' && direction !== 'DESC')
       throw new DatabaseError('Invalid sort direction', 400);
-
-    return `${column(field, table)}.${direction.toLowerCase()}`;
-  });
-  order.push('record_id.asc');
-  params.set('order', order.join(','));
-  params.set('offset', String((page - 1) * size));
-  params.set('limit', String(size));
-  const { data, headers } = await access.database.request<StoredRecord[]>(
-    'bitable_records',
-    {
-      query: params,
-      headers: { Prefer: 'count=exact' },
-    },
+    request = request.order(column(field, table), {
+      ascending: direction === 'ASC',
+    });
+  }
+  const offset = (page - 1) * size;
+  const { data, count } = checkedDatabaseResult(
+    await request
+      .order('record_id', { ascending: true })
+      .range(offset, offset + size - 1),
   );
-  const range = headers.get('content-range');
-  const count = range?.match(/\/(\d+)$/)?.[1];
-  if (!Array.isArray(data) || count === undefined)
-    throw new Error('Invalid CloudBase query result');
-  const totalCount = Number(count);
-  if (!Number.isSafeInteger(totalCount))
-    throw new Error('Invalid CloudBase count');
+  if (!Array.isArray(data) || count === null || !Number.isSafeInteger(count))
+    throw new Error('Invalid database query result');
 
-  return { pageData: data.map(recordOf), totalCount };
+  return {
+    pageData: (data as StoredRecord[]).map(recordOf),
+    totalCount: count,
+  };
 }
 
 export async function queryBitableRecord(
@@ -315,15 +311,18 @@ export async function queryBitableRecord(
   access: DatabaseAccess,
 ) {
   if (!id) throw new DatabaseError('Invalid record ID', 400);
-  const { params } = await prepare(tableId, access);
-  params.append('record_id', `eq.${id}`);
-  params.set('limit', '1');
-  const { data } = await access.database.request<StoredRecord[]>(
-    'bitable_records',
-    { query: params },
-  );
+  const { table, predicates } = await prepare(tableId, access);
+  let request = access.database
+    .from('bitable_records')
+    .select('record_id,fields,metadata')
+    .eq('table_id', table.id)
+    .eq('file_token', table.fileToken)
+    .eq('deleted', false)
+    .eq('record_id', id);
+  if (predicates.length) request = request.or(`and(${predicates.join(',')})`);
+  const { data } = checkedDatabaseResult(await request.limit(1));
   if (!Array.isArray(data) || data.length > 1)
-    throw new Error('Invalid CloudBase query result');
+    throw new Error('Invalid database query result');
 
-  return data.length ? recordOf(data[0]) : null;
+  return data.length ? recordOf(data[0] as StoredRecord) : null;
 }

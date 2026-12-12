@@ -20,13 +20,15 @@
 
 ## 多维表格与 PostgreSQL 读写分离
 
-此能力由业务项目按需启用，本模板现有页面不使用它。写入继续通过 `mobx-lark` 操作多维表格；读取可通过 `DatabaseTable` 查询 CloudBase PostgreSQL 的同步副本。副本最终一致，不能用于支付查重等必须读取最新数据的决策。
+此能力由业务项目按需启用，本模板现有页面不使用它。写入继续通过 `mobx-lark` 操作多维表格；读取可通过 `DatabaseTable` 查询 Supabase 或 CloudBase PostgreSQL 的同步副本。副本最终一致，不能用于支付查重等必须读取最新数据的决策。
 
 ### 配置与权限
 
-1. 在 CloudBase PostgreSQL 中执行 `scripts/bitable.sql` 和 `scripts/edit-history.sql`，刷新 PostgREST schema；仅给服务端角色授予所需表权限和同步函数执行权限，检查并撤销匿名、浏览器角色的现有授权。
-2. 仅在服务端配置 `CLOUDBASE_ENV_ID`、`CLOUDBASE_API_KEY`、`JWT_SECRET` 和 `BITABLE_DATABASE_CONFIG`；禁止使用 `NEXT_PUBLIC_` 暴露数据库密钥。未配置时查询接口默认拒绝访问。
-3. `BITABLE_DATABASE_CONFIG` 是 JSON，其中 `tables` 声明每张表的 `id`、`fileToken`、逻辑字段名到飞书字段名的 `fields`；`grants` 明确指定经 JWT 验证的 `principalId`、`tableId` 和范围。`scope.equal` 按配置的逻辑字段作精确匹配；`scope.all: true` 授予该表所有记录，不要用于非公开数据。
+1. 在选定的 PostgreSQL 中执行 `scripts/bitable.sql` 和 `scripts/edit-history.sql`，刷新 PostgREST schema；仅给服务端角色授予所需表权限和同步函数执行权限，检查并撤销匿名、浏览器角色的现有授权。
+2. 仅在服务端配置 `JWT_SECRET`、`BITABLE_DATABASE_CONFIG` 和数据库凭据。Supabase 使用 `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`；CloudBase 使用 `CLOUDBASE_ENV_ID`、`CLOUDBASE_API_KEY`。禁止使用 `NEXT_PUBLIC_` 暴露数据库密钥。未配置业务授权时查询接口默认拒绝访问。
+3. 默认优先 Supabase：只要设置了任一 Supabase 变量，就必须完整配置 Supabase，不会因配置缺失或连接失败而回退。若未设置 Supabase 变量，则使用 CloudBase；也可设置 `DATABASE_PROVIDER=supabase` 或 `DATABASE_PROVIDER=cloudbase` 显式选择。配置错误会报错，不会切换到另一个数据库。
+4. 服务端通过 `createDatabaseClient()` 初始化兼容客户端；数据库操作只使用两家 SDK 共有的 `from`、`select`、过滤、排序、分页、`upsert` 和 `rpc` 等 API，并检查返回的 `error`。CloudBase PostgreSQL 仅支持 `public` schema；Supabase 也应使用该 schema。服务端密钥不替代应用层逐请求授权。
+5. `BITABLE_DATABASE_CONFIG` 是 JSON，其中 `tables` 声明每张表的 `id`、`fileToken`、逻辑字段名到飞书字段名的 `fields`；`grants` 明确指定经 JWT 验证的 `principalId`、`tableId` 和范围。`scope.equal` 按配置的逻辑字段作精确匹配；`scope.all: true` 授予该表所有记录，不要用于非公开数据。
 
 ```json
 {
@@ -107,7 +109,7 @@ export const getStaticProps: GetStaticProps = async () => {
 
 ### 事件与编辑历史
 
-默认的 `POST /api/Lark/event` 在未配置时关闭，只支持飞书 Encrypt Key 加密模式。仅在服务端配置 `LARK_EVENT_CONFIG`（JSON，含 `appId` 和 `tenantKey`）、`LARK_EVENT_ENCRYPT_KEY`、`LARK_EVENT_VERIFICATION_TOKEN`，以及前述 CloudBase、多维表格和飞书应用凭据。入口验证原始请求签名、Token、应用、租户与 `BITABLE_DATABASE_CONFIG.tables` 中的 Base/表白名单，再调用同步和历史处理器。
+默认的 `POST /api/Lark/event` 在未配置时关闭，只支持飞书 Encrypt Key 加密模式。仅在服务端配置 `LARK_EVENT_CONFIG`（JSON，含 `appId` 和 `tenantKey`）、`LARK_EVENT_ENCRYPT_KEY`、`LARK_EVENT_VERIFICATION_TOKEN`，以及前述数据库、多维表格和飞书应用凭据。入口验证原始请求签名、Token、应用、租户与 `BITABLE_DATABASE_CONFIG.tables` 中的 Base/表白名单，再调用同步和历史处理器。
 
 在飞书后台启用事件订阅，将请求地址设为 `https://你的域名/api/Lark/event`，配置相同的 Encrypt Key 和 Verification Token，添加 `drive.file.bitable_record_changed_v1` 事件，并按官方文档开通应用和用户身份所需权限、把应用加入 Base。对每个白名单 Base，使用已认证的飞书客户端调用 `POST drive/v1/files/{fileToken}/subscribe?file_type=bitable` 并检查结果；入口不会自动订阅。配置后用实际记录变更验证投递。
 

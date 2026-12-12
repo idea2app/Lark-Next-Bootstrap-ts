@@ -7,9 +7,9 @@ import {
   BitableHistory,
   handleBitableRecordChanged,
 } from '../lib/BitableHistory';
-import { CloudBaseClient } from '../lib/CloudBase';
 import { createEditHistoryHandler } from '../pages/api/Lark/bitable/edit-history';
 import type { NewEditHistory } from '../shared/EditHistory';
+import { createTestDatabase } from './database-helper';
 import { apiRequest, nextResponse, response } from './helpers';
 
 const { sign } = jwt;
@@ -53,33 +53,26 @@ function event() {
 
 test('verified event batches are idempotent and preserve event indexes', async () => {
   const rows = new Map<string, NewEditHistory>();
-  const database = new CloudBaseClient({
-    envId: 'test',
-    apiKey: 'secret',
-    fetch: async (url, options) => {
-      assert.ok(url instanceof URL);
-      assert.ok(options);
-      assert.ok(options.headers instanceof Headers);
-      assert.ok(typeof options.body === 'string');
-      assert.equal(
-        url.searchParams.get('on_conflict'),
-        'appId,tenantKey,eventId,eventIndex',
+  const database = createTestDatabase(async (url, options) => {
+    assert.ok(url instanceof URL);
+    assert.ok(options);
+    assert.ok(options.headers instanceof Headers);
+    assert.ok(typeof options.body === 'string');
+    assert.equal(
+      url.searchParams.get('on_conflict'),
+      'appId,tenantKey,eventId,eventIndex',
+    );
+    const prefer = options.headers.get('Prefer');
+    assert.ok(prefer);
+    assert.match(prefer, /resolution=ignore-duplicates/);
+    for (const row of JSON.parse(options.body) as NewEditHistory[]) {
+      const key = [row.appId, row.tenantKey, row.eventId, row.eventIndex].join(
+        ':',
       );
-      const prefer = options.headers.get('Prefer');
-      assert.ok(prefer);
-      assert.match(prefer, /resolution=ignore-duplicates/);
-      for (const row of JSON.parse(options.body) as NewEditHistory[]) {
-        const key = [
-          row.appId,
-          row.tenantKey,
-          row.eventId,
-          row.eventIndex,
-        ].join(':');
-        if (!rows.has(key)) rows.set(key, row);
-      }
+      if (!rows.has(key)) rows.set(key, row);
+    }
 
-      return new Response(null, { status: 204 });
-    },
+    return new Response(null, { status: 204 });
   });
   const history = new BitableHistory(database);
   const insert = (entries: NewEditHistory[]) => history.insert(entries);
@@ -97,6 +90,39 @@ test('verified event batches are idempotent and preserve event indexes', async (
   invalid.event.action_list[1].record_id = '';
   await assert.rejects(() => handleBitableRecordChanged(invalid, insert));
   assert.equal(rows.size, 2);
+});
+
+test('history filters and pagination propagate database failures', async () => {
+  let url: URL | undefined;
+  let fail = false;
+  const history = new BitableHistory(
+    createTestDatabase(async input => {
+      assert.ok(input instanceof URL);
+      url = input;
+      if (fail) return Response.json({ message: 'denied' }, { status: 403 });
+
+      return Response.json([], { headers: { 'Content-Range': '*/0' } });
+    }),
+  );
+  const query = {
+    fileToken: 'base',
+    tableId: 'table',
+    recordId: 'record',
+    action: 'record_edited' as const,
+    createdAfter: 123,
+    pageIndex: 2,
+    pageSize: 5,
+  };
+  assert.deepEqual(await history.query(query), { pageData: [], totalCount: 0 });
+  assert.equal(url?.searchParams.get('action'), 'eq.record_edited');
+  assert.equal(url?.searchParams.get('createdAt'), 'gt.123');
+  assert.equal(url?.searchParams.get('offset'), '5');
+  assert.equal(url?.searchParams.get('limit'), '5');
+  fail = true;
+  await assert.rejects(
+    history.query(query),
+    /PostgreSQL request failed \(403\)/,
+  );
 });
 
 test('Lark JSON values are compared by field ID and only changes are stored', async () => {
@@ -277,31 +303,30 @@ test('history checks the exact authorized base and record before querying', asyn
   const oldSecret = process.env.JWT_SECRET;
   process.env.JWT_SECRET = 'test-secret';
   const calls: URL[] = [];
-  const database = new CloudBaseClient({
-    envId: 'test',
-    apiKey: 'secret',
-    fetch: async url => {
-      assert.ok(url instanceof URL);
-      calls.push(url);
-      if (url.pathname.endsWith('/bitable_records')) {
-        assert.equal(url.searchParams.get('file_token'), 'eq.base');
-        const ids = url.searchParams.getAll('record_id');
+  const database = createTestDatabase(async url => {
+    assert.ok(url instanceof URL);
+    calls.push(url);
+    if (url.pathname.endsWith('/bitable_records')) {
+      assert.equal(url.searchParams.get('file_token'), 'eq.base');
+      const ids = url.searchParams.getAll('record_id');
+      const scope = url.searchParams.get('or');
 
-        return Response.json(
-          ids.includes('eq.allowed') && ids.every(id => id === 'eq.allowed')
-            ? [{ record_id: 'allowed', fields: {}, metadata: {} }]
-            : [],
-        );
-      }
-      assert.equal(url.searchParams.get('fileToken'), 'eq.base');
-      assert.equal(url.searchParams.get('recordId'), 'eq.allowed');
-      assert.equal(
-        url.searchParams.get('order'),
-        'createdAt.desc,eventId.desc,eventIndex.desc,id.desc',
+      return Response.json(
+        scope === '(and(record_id.eq."allowed"))' &&
+          ids.includes('eq.allowed') &&
+          ids.every(id => id === 'eq.allowed')
+          ? [{ record_id: 'allowed', fields: {}, metadata: {} }]
+          : [],
       );
+    }
+    assert.equal(url.searchParams.get('fileToken'), 'eq.base');
+    assert.equal(url.searchParams.get('recordId'), 'eq.allowed');
+    assert.equal(
+      url.searchParams.get('order'),
+      'createdAt.desc,eventId.desc,eventIndex.desc,id.desc',
+    );
 
-      return Response.json([], { headers: { 'Content-Range': '*/0' } });
-    },
+    return Response.json([], { headers: { 'Content-Range': '*/0' } });
   });
   const handler = createEditHistoryHandler(claims => ({
     database,

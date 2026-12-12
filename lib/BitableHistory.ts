@@ -7,7 +7,7 @@ import type {
   EditHistoryPage,
   NewEditHistory,
 } from '../shared/EditHistory';
-import type { CloudBaseClient } from './CloudBase';
+import { checkedDatabaseResult, type DatabaseClient } from './DatabaseClient';
 
 type ObjectValue = Record<string, unknown>;
 
@@ -210,23 +210,21 @@ export async function handleBitableRecordChanged(
 }
 
 /**
- * Construct with a server-only CloudBaseClient. Never expose its API key to
+ * Construct with a server-only database client. Never expose its API key to
  * the browser, and do not grant public database API roles access to the table.
  */
 export class BitableHistory {
-  constructor(private readonly database: CloudBaseClient) {}
+  constructor(private readonly database: DatabaseClient) {}
 
   async insert(entries: NewEditHistory[]): Promise<void> {
     if (!entries.length) return;
 
-    await this.database.request('edit_history', {
-      method: 'POST',
-      query: new URLSearchParams({
-        on_conflict: 'appId,tenantKey,eventId,eventIndex',
+    checkedDatabaseResult(
+      await this.database.from('edit_history').upsert(entries, {
+        onConflict: 'appId,tenantKey,eventId,eventIndex',
+        ignoreDuplicates: true,
       }),
-      headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' },
-      body: entries,
-    });
+    );
   }
 
   async query({
@@ -247,39 +245,36 @@ export class BitableHistory {
       !Number.isSafeInteger(pageSize) ||
       pageSize < 1 ||
       pageSize > 100 ||
-      !Number.isSafeInteger((pageIndex - 1) * pageSize) ||
+      !Number.isSafeInteger(pageIndex * pageSize - 1) ||
       (createdAfter !== undefined &&
         (!Number.isSafeInteger(createdAfter) || createdAfter < 0))
     )
       throw new TypeError('Invalid edit history query');
     if (action !== undefined) actionOf(action);
 
-    const query = new URLSearchParams({
-      select: '*',
-      fileToken: `eq.${fileToken}`,
-      tableId: `eq.${tableId}`,
-      recordId: `eq.${recordId}`,
-      order: 'createdAt.desc,eventId.desc,eventIndex.desc,id.desc',
-      limit: String(pageSize),
-      offset: String((pageIndex - 1) * pageSize),
-    });
+    let query = this.database
+      .from('edit_history')
+      .select('*', { count: 'exact' })
+      .eq('fileToken', fileToken)
+      .eq('tableId', tableId)
+      .eq('recordId', recordId);
 
-    if (action) query.set('action', `eq.${action}`);
-    if (createdAfter !== undefined)
-      query.set('createdAt', `gt.${createdAfter}`);
+    if (action) query = query.eq('action', action);
+    if (createdAfter !== undefined) query = query.gt('createdAt', createdAfter);
 
-    const { data, headers } = await this.database.request<
-      EditHistoryPage['pageData']
-    >('edit_history', { query, headers: { Prefer: 'count=exact' } });
+    const offset = (pageIndex - 1) * pageSize;
+    const { data, count } = checkedDatabaseResult(
+      await query
+        .order('createdAt', { ascending: false })
+        .order('eventId', { ascending: false })
+        .order('eventIndex', { ascending: false })
+        .order('id', { ascending: false })
+        .range(offset, offset + pageSize - 1),
+    );
 
-    const total = headers.get('content-range')?.match(/\/(\d+)$/)?.[1];
-    if (
-      !Array.isArray(data) ||
-      total === undefined ||
-      !Number.isSafeInteger(Number(total))
-    )
+    if (!Array.isArray(data) || count === null || !Number.isSafeInteger(count))
       throw new Error('Invalid edit history database response');
 
-    return { pageData: data, totalCount: Number(total) };
+    return { pageData: data as EditHistoryPage['pageData'], totalCount: count };
   }
 }

@@ -70,7 +70,7 @@ The `pages/api` directory is mapped to `/api/*`. Files in this directory are tre
 
 ### Optional Bitable read/write separation
 
-The scaffold includes an opt-in Bitable and CloudBase PostgreSQL integration:
+The scaffold includes an opt-in Bitable and Supabase or CloudBase PostgreSQL integration:
 writes remain in Lark, while synchronized records can be queried from PostgreSQL.
 Existing pages do not use it. See [AGENTS.md](AGENTS.md) for configuration,
 authorization, synchronization, edit history, and SSR/ISR usage. Review the

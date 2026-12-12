@@ -3,7 +3,7 @@ import type {
   BitableTableDefinition,
 } from '../shared/BitableSchema';
 import type { DatabaseRecord } from '../shared/Database';
-import type { CloudBaseClient } from './CloudBase';
+import { checkedDatabaseResult, type DatabaseClient } from './DatabaseClient';
 
 export interface BitableChange {
   fileToken: string;
@@ -29,7 +29,7 @@ export interface BitableRecordChangedEvent {
 }
 
 export interface BitableSynchronizerOptions {
-  database: CloudBaseClient;
+  database: DatabaseClient;
   schema: BitableSchema;
   readRecord: (
     table: BitableTableDefinition,
@@ -80,16 +80,14 @@ export class BitableSynchronizer {
     let fields: DatabaseRecord['fields'] = {};
     let metadata: Partial<DatabaseRecord> = {};
     if (!change.deleted) {
-      const query = new URLSearchParams({
-        select: 'version',
-        file_token: `eq.${change.fileToken}`,
-        table_id: `eq.${change.tableId}`,
-        record_id: `eq.${change.recordId}`,
-        limit: '1',
-      });
-      const { data } = await database.request<{ version: number | string }[]>(
-        'bitable_records',
-        { query },
+      const { data } = checkedDatabaseResult(
+        await database
+          .from('bitable_records')
+          .select('version')
+          .eq('file_token', change.fileToken)
+          .eq('table_id', change.tableId)
+          .eq('record_id', change.recordId)
+          .limit(1),
       );
       if (!Array.isArray(data) || data.length > 1)
         throw new Error('Invalid Bitable synchronization state');
@@ -132,9 +130,8 @@ export class BitableSynchronizer {
             : String(value),
       ]),
     );
-    await database.request('rpc/sync_bitable_record', {
-      method: 'POST',
-      body: {
+    checkedDatabaseResult(
+      await database.rpc('sync_bitable_record', {
         p_file_token: change.fileToken,
         p_table_id: change.tableId,
         p_record_id: change.recordId,
@@ -143,8 +140,8 @@ export class BitableSynchronizer {
         p_fields: fields,
         p_search: search,
         p_metadata: metadata,
-      },
-    });
+      }),
+    );
   }
 
   /** Verify event authenticity, tenant and app before calling this method. */
