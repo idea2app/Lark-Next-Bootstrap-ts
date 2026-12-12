@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 
 import NextMDX from '@next/mdx';
-import { withSentryConfig } from '@sentry/nextjs';
+import { withSentryConfig } from '@sentry/nextjs/config';
 import withSerwistInit from '@serwist/next';
 import CopyPlugin from 'copy-webpack-plugin';
 import { readdirSync, statSync } from 'fs';
@@ -94,7 +94,18 @@ const nextConfig = withSerwist(
     withMDX({
       output: CI ? 'standalone' : undefined,
       pageExtensions: ['ts', 'tsx', 'js', 'jsx', 'md', 'mdx'],
-      transpilePackages: ['@sentry/browser'],
+      transpilePackages: ['@serwist/next', 'idea-react', 'marked'],
+      outputFileTracingIncludes: {
+        '/*': [
+          // Bootstrap exports redirect js/src/*.js to js/dist/*.js at runtime.
+          './node_modules/.pnpm/bootstrap@*/node_modules/bootstrap/js/dist/**/*.js',
+          './node_modules/.pnpm/node_modules/@floating-ui/{core,dom,utils}/**/*',
+          './node_modules/.pnpm/node_modules/vanilla-calendar-pro/**/*',
+          './node_modules/.pnpm/node_modules/@swc/helpers/**/*',
+          './node_modules/.pnpm/node_modules/@shikijs/{langs,themes}/**/*',
+          './node_modules/.pnpm/node_modules/@sentry/conventions/**/*',
+        ],
+      },
       webpack,
       rewrites,
     }),
@@ -104,7 +115,9 @@ const nextConfig = withSerwist(
 export default isDev || !SENTRY_AUTH_TOKEN
   ? nextConfig
   : withSentryConfig(nextConfig, {
-      autoInstrumentServerFunctions: false,
+      webpack: {
+        autoInstrumentServerFunctions: false,
+      },
       org: SENTRY_ORG,
       project: SENTRY_PROJECT,
       authToken: SENTRY_AUTH_TOKEN,
