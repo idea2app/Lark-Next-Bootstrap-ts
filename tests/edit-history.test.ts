@@ -1,0 +1,335 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import jwt from 'jsonwebtoken';
+
+import {
+  BitableHistory,
+  handleBitableRecordChanged,
+} from '../lib/BitableHistory';
+import { CloudBaseClient } from '../lib/CloudBase';
+import { createEditHistoryHandler } from '../pages/api/Lark/bitable/edit-history';
+import type { NewEditHistory } from '../shared/EditHistory';
+import { apiRequest, nextResponse, response } from './helpers';
+
+const { sign } = jwt;
+
+interface EventAction {
+  action: string;
+  record_id: string;
+  before_value?: { field_id: string; field_value: string }[];
+  after_value?: { field_id: string; field_value: string }[];
+}
+
+function event() {
+  return {
+    header: {
+      event_id: 'event-1',
+      event_type: 'drive.file.bitable_record_changed_v1',
+      app_id: 'app',
+      tenant_key: 'tenant',
+      create_time: '1700000000000',
+    },
+    event: {
+      file_type: 'bitable',
+      file_token: 'base',
+      table_id: 'table',
+      action_list: [
+        {
+          action: 'record_edited',
+          record_id: 'record',
+          before_value: [{ field_id: 'f', field_value: '"old"' }],
+          after_value: [{ field_id: 'f', field_value: '"new"' }],
+        },
+        {
+          action: 'record_deleted',
+          record_id: 'other',
+          before_value: [{ field_id: 'f', field_value: '"deleted"' }],
+        },
+      ] as EventAction[],
+    },
+  };
+}
+
+test('verified event batches are idempotent and preserve event indexes', async () => {
+  const rows = new Map<string, NewEditHistory>();
+  const database = new CloudBaseClient({
+    envId: 'test',
+    apiKey: 'secret',
+    fetch: async (url, options) => {
+      assert.ok(url instanceof URL);
+      assert.ok(options);
+      assert.ok(options.headers instanceof Headers);
+      assert.ok(typeof options.body === 'string');
+      assert.equal(
+        url.searchParams.get('on_conflict'),
+        'appId,tenantKey,eventId,eventIndex',
+      );
+      const prefer = options.headers.get('Prefer');
+      assert.ok(prefer);
+      assert.match(prefer, /resolution=ignore-duplicates/);
+      for (const row of JSON.parse(options.body) as NewEditHistory[]) {
+        const key = [
+          row.appId,
+          row.tenantKey,
+          row.eventId,
+          row.eventIndex,
+        ].join(':');
+        if (!rows.has(key)) rows.set(key, row);
+      }
+
+      return new Response(null, { status: 204 });
+    },
+  });
+  const history = new BitableHistory(database);
+  const insert = (entries: NewEditHistory[]) => history.insert(entries);
+
+  await handleBitableRecordChanged(event(), insert);
+  await handleBitableRecordChanged(event(), insert);
+  assert.equal(rows.size, 2);
+  assert.deepEqual(
+    [...rows.values()].map(row => row.eventIndex),
+    [0, 1],
+  );
+  assert.equal([...rows.values()][0].beforeFields[0].field_value, 'old');
+  const invalid = event();
+  invalid.header.event_id = 'invalid-event';
+  invalid.event.action_list[1].record_id = '';
+  await assert.rejects(() => handleBitableRecordChanged(invalid, insert));
+  assert.equal(rows.size, 2);
+});
+
+test('Lark JSON values are compared by field ID and only changes are stored', async () => {
+  const payload = event();
+  payload.event.action_list[0].before_value = [
+    { field_id: 'same', field_value: '{"a":1,"b":[2,3]}' },
+    { field_id: 'modified', field_value: '[{"text":"old"}]' },
+    { field_id: 'removed', field_value: 'null' },
+  ];
+  payload.event.action_list[0].after_value = [
+    { field_id: 'same', field_value: '{ "b": [2,3], "a": 1 }' },
+    { field_id: 'modified', field_value: '[{"text":"new"}]' },
+    { field_id: 'added', field_value: 'null' },
+  ];
+  let written: NewEditHistory[] = [];
+  const count = await handleBitableRecordChanged(
+    payload,
+    async entries => {
+      written = entries;
+    },
+    async (fileToken, tableId) => {
+      assert.equal(fileToken, 'base');
+      assert.equal(tableId, 'table');
+
+      return new Map([
+        ['modified', 'Title'],
+        ['removed', 'Removed'],
+        ['added', 'Added'],
+      ]);
+    },
+  );
+  assert.equal(count, 2);
+  assert.deepEqual(written[0].beforeFields, [
+    {
+      field_id: 'modified',
+      field_name: 'Title',
+      field_value: [{ text: 'old' }],
+    },
+    { field_id: 'removed', field_name: 'Removed', field_value: null },
+  ]);
+  assert.deepEqual(written[0].afterFields, [
+    {
+      field_id: 'modified',
+      field_name: 'Title',
+      field_value: [{ text: 'new' }],
+    },
+    { field_id: 'added', field_name: 'Added', field_value: null },
+  ]);
+});
+
+test('unchanged actions are skipped without changing later event indexes', async () => {
+  const payload = event();
+  payload.event.action_list[0].before_value = [
+    { field_id: 'same', field_value: '{"a":1,"b":2}' },
+  ];
+  payload.event.action_list[0].after_value = [
+    { field_id: 'same', field_value: '{"b":2,"a":1}' },
+  ];
+  let written: NewEditHistory[] = [];
+  assert.equal(
+    await handleBitableRecordChanged(payload, async entries => {
+      written = entries;
+    }),
+    1,
+  );
+  assert.deepEqual(
+    written.map(entry => entry.eventIndex),
+    [1],
+  );
+
+  payload.event.action_list.pop();
+  assert.equal(
+    await handleBitableRecordChanged(
+      payload,
+      async () => assert.fail('Unexpected write'),
+      async () => assert.fail('Unexpected field lookup'),
+    ),
+    0,
+  );
+});
+
+test('empty record additions and deletions remain in the audit history', async () => {
+  const payload = event();
+  payload.event.action_list = [
+    { action: 'record_added', record_id: 'added' },
+    { action: 'record_edited', record_id: 'unchanged' },
+    { action: 'record_deleted', record_id: 'deleted' },
+  ];
+  let written: NewEditHistory[] = [];
+  assert.equal(
+    await handleBitableRecordChanged(
+      payload,
+      async entries => {
+        written = entries;
+      },
+      async () => assert.fail('Unexpected field lookup'),
+    ),
+    2,
+  );
+  assert.deepEqual(
+    written.map(({ eventIndex, action, beforeFields, afterFields }) => ({
+      eventIndex,
+      action,
+      beforeFields,
+      afterFields,
+    })),
+    [
+      {
+        eventIndex: 0,
+        action: 'record_added',
+        beforeFields: [],
+        afterFields: [],
+      },
+      {
+        eventIndex: 2,
+        action: 'record_deleted',
+        beforeFields: [],
+        afterFields: [],
+      },
+    ],
+  );
+});
+
+test('invalid field JSON and name lookup errors do not write partial batches', async () => {
+  const payload = event();
+  payload.event.action_list[1].before_value![0].field_value = '{invalid';
+  await assert.rejects(
+    () =>
+      handleBitableRecordChanged(payload, async () =>
+        assert.fail('Unexpected write'),
+      ),
+    SyntaxError,
+  );
+  await assert.rejects(
+    () =>
+      handleBitableRecordChanged(
+        event(),
+        async () => assert.fail('Unexpected write'),
+        async () => {
+          throw new Error('lookup failed');
+        },
+      ),
+    /lookup failed/,
+  );
+});
+
+test('history rejects missing configuration and invalid authentication', async () => {
+  const oldSecret = process.env.JWT_SECRET;
+  const oldConfig = process.env.BITABLE_DATABASE_CONFIG;
+  process.env.JWT_SECRET = 'test-secret';
+  delete process.env.BITABLE_DATABASE_CONFIG;
+  try {
+    const handler = createEditHistoryHandler();
+    const request = apiRequest({
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${sign({ sub: 'user' }, 'test-secret')}`,
+      },
+      cookies: {},
+      query: { tableId: 'table', recordId: 'record' },
+    });
+    const denied = response();
+    await handler(request, nextResponse(denied));
+    assert.equal(denied.statusCode, 403);
+    request.headers.authorization = `Bearer ${sign({ sub: 'user' }, 'wrong')}`;
+    const invalid = response();
+    await handler(request, nextResponse(invalid));
+    assert.equal(invalid.statusCode, 401);
+  } finally {
+    if (oldSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = oldSecret;
+    if (oldConfig === undefined) delete process.env.BITABLE_DATABASE_CONFIG;
+    else process.env.BITABLE_DATABASE_CONFIG = oldConfig;
+  }
+});
+
+test('history checks the exact authorized base and record before querying', async () => {
+  const oldSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'test-secret';
+  const calls: URL[] = [];
+  const database = new CloudBaseClient({
+    envId: 'test',
+    apiKey: 'secret',
+    fetch: async url => {
+      assert.ok(url instanceof URL);
+      calls.push(url);
+      if (url.pathname.endsWith('/bitable_records')) {
+        assert.equal(url.searchParams.get('file_token'), 'eq.base');
+        const ids = url.searchParams.getAll('record_id');
+
+        return Response.json(
+          ids.includes('eq.allowed') && ids.every(id => id === 'eq.allowed')
+            ? [{ record_id: 'allowed', fields: {}, metadata: {} }]
+            : [],
+        );
+      }
+      assert.equal(url.searchParams.get('fileToken'), 'eq.base');
+      assert.equal(url.searchParams.get('recordId'), 'eq.allowed');
+      assert.equal(
+        url.searchParams.get('order'),
+        'createdAt.desc,eventId.desc,eventIndex.desc,id.desc',
+      );
+
+      return Response.json([], { headers: { 'Content-Range': '*/0' } });
+    },
+  });
+  const handler = createEditHistoryHandler(claims => ({
+    database,
+    schema: [{ id: 'table', fileToken: 'base', fields: {} }],
+    principal: { id: claims.sub || '' },
+    authorize: () => ({ equal: { id: 'allowed' } }),
+  }));
+  const request = apiRequest({
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${sign({ sub: 'user' }, 'test-secret')}`,
+    },
+    cookies: {},
+    query: { tableId: 'table', recordId: 'other' },
+  });
+  try {
+    const denied = response();
+    await handler(request, nextResponse(denied));
+    assert.equal(denied.statusCode, 404);
+    assert.equal(calls.length, 1);
+    request.query.recordId = 'allowed';
+    const allowed = response();
+    await handler(request, nextResponse(allowed));
+    assert.equal(allowed.statusCode, 200);
+    assert.deepEqual(allowed.body, { pageData: [], totalCount: 0 });
+    assert.equal(calls.length, 3);
+  } finally {
+    if (oldSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = oldSecret;
+  }
+});

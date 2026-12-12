@@ -68,6 +68,14 @@ You can start editing the page by modifying `pages/index.tsx`. The page auto-upd
 
 The `pages/api` directory is mapped to `/api/*`. Files in this directory are treated as API routes instead of React pages.
 
+### Optional Bitable read/write separation
+
+The scaffold includes an opt-in Bitable and CloudBase PostgreSQL integration:
+writes remain in Lark, while synchronized records can be queried from PostgreSQL.
+Existing pages do not use it. See [AGENTS.md](AGENTS.md) for configuration,
+authorization, synchronization, edit history, and SSR/ISR usage. Review the
+security and eventual-consistency limitations before enabling it.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

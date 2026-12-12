@@ -18,6 +18,139 @@
 - 运行命令前先核对 `package.json` 中是否定义该脚本。文档、CI、Git hooks 和容器命令必须与真实可用的脚本及运行环境一致。
 - 保留插件和配置现有的正确组合方式；使用当前版本文档中的入口，不重复包装、重复导出或显式重写已经满足需求的默认值。
 
+## 多维表格与 PostgreSQL 读写分离
+
+此能力由业务项目按需启用，本模板现有页面不使用它。写入继续通过 `mobx-lark` 操作多维表格；读取可通过 `DatabaseTable` 查询 CloudBase PostgreSQL 的同步副本。副本最终一致，不能用于支付查重等必须读取最新数据的决策。
+
+### 配置与权限
+
+1. 在 CloudBase PostgreSQL 中执行 `scripts/bitable.sql` 和 `scripts/edit-history.sql`，刷新 PostgREST schema；仅给服务端角色授予所需表权限和同步函数执行权限，检查并撤销匿名、浏览器角色的现有授权。
+2. 仅在服务端配置 `CLOUDBASE_ENV_ID`、`CLOUDBASE_API_KEY`、`JWT_SECRET` 和 `BITABLE_DATABASE_CONFIG`；禁止使用 `NEXT_PUBLIC_` 暴露数据库密钥。未配置时查询接口默认拒绝访问。
+3. `BITABLE_DATABASE_CONFIG` 是 JSON，其中 `tables` 声明每张表的 `id`、`fileToken`、逻辑字段名到飞书字段名的 `fields`；`grants` 明确指定经 JWT 验证的 `principalId`、`tableId` 和范围。`scope.equal` 按配置的逻辑字段作精确匹配；`scope.all: true` 授予该表所有记录，不要用于非公开数据。
+
+```json
+{
+  "tables": [
+    {
+      "id": "your-table-id",
+      "fileToken": "your-base-token",
+      "fields": { "owner": "所有者ID", "name": "名称" }
+    }
+  ],
+  "grants": [
+    {
+      "principalId": "user-id",
+      "tableId": "your-table-id",
+      "scope": { "equal": { "owner": "user-id" } }
+    }
+  ]
+}
+```
+
+配置示例中的 ID 仅为占位符；按实际用户、字段和权限策略替换。示例中的所有者 ID 应为普通文本字段；对象和数组会序列化后匹配，不能当作单个用户 ID。需要更复杂的身份或行级授权时，提供自己的 `DatabaseAccess` / `QueryAuthorizer`，并使 API、SSR 和历史查询复用同一授权规则。不能从请求参数构造可信身份或绕过授权。
+
+### 模型与服务端渲染
+
+业务模型继承 `DatabaseTable<记录类型>()`，设置多维表格的 `client`，并在构造函数中传入 Base ID 和表 ID。`getOne`、`getList` 从数据库代理读取；继承的 `updateOne`、`deleteOne` 仍写入飞书。字段过滤和排序必须使用所配置的逻辑字段名；复杂过滤可重写 `databaseFilter`。
+
+数据库代理为 `GET /api/database/:tableId` 和 `GET /api/database/:tableId/:recordId`，接受已签名的 `token` cookie 或 Bearer JWT。列表的 `filter`、`sort` 是 JSON，分页参数为 `page`、`size`；支持 `all`、`any` 和 `equal` 过滤。查询返回已配置字段和飞书创建、修改人及时间元信息；授权时也应评估这些元信息的敏感性。默认按记录 ID 稳定排序，单页最多 100 条。
+
+SSR/ISR 不应通过公开 HTTP 接口回连本站。服务端按请求验证身份后用 `createConfiguredDatabaseAccess` 构造授权，再用 `createServerDatabaseReader(access)` 和 `ServerDatabase<记录类型>()(业务模型, reader)` 包装模型；不要跨请求复用绑定身份的 reader 或模型类。SSR 的个性化响应应设置 `Cache-Control: private, no-store`。ISR 只能查询明确公开的数据：为公开数据显式配置专用只读授权，不得把用户身份或私有数据放入静态缓存。以下是服务端查询的基本形式：
+
+```ts
+import { createConfiguredDatabaseAccess } from '../lib/BitableQuery';
+import {
+  createServerDatabaseReader,
+  ServerDatabase,
+} from '../lib/ServerDatabase';
+
+const access = createConfiguredDatabaseAccess(verifiedClaims);
+if (!access) throw new Error('Database access denied');
+
+const reader = createServerDatabaseReader(access);
+const ServerModel = ServerDatabase<MyRecord>()(MyModel, reader);
+const records = await new ServerModel().getList({}, 1, 20);
+```
+
+`verifiedClaims` 必须来自服务端 JWT 验签或服务端明确配置的公开身份；以上类型、模型和表配置由业务项目提供。`getStaticProps` 使用公开身份并按需要返回 `revalidate`；`getServerSideProps` 使用当前请求的已验证身份。
+
+例如，公开数据的 ISR 页面可在配置中为 `public-reader` 单独授予公开范围，然后使用：
+
+```ts
+import type { GetStaticProps } from 'next';
+
+import { createConfiguredDatabaseAccess } from '../lib/BitableQuery';
+import {
+  createServerDatabaseReader,
+  ServerDatabase,
+} from '../lib/ServerDatabase';
+import { MyModel, type MyRecord } from '../models/MyModel';
+
+export const getStaticProps: GetStaticProps = async () => {
+  const access = createConfiguredDatabaseAccess({ sub: 'public-reader' });
+  if (!access) throw new Error('Public database access is not configured');
+
+  const ServerModel = ServerDatabase<MyRecord>()(
+    MyModel,
+    createServerDatabaseReader(access),
+  );
+  const records = await new ServerModel().getList({}, 1, 20);
+
+  return {
+    props: { records: JSON.parse(JSON.stringify(records)) },
+    revalidate: 60,
+  };
+};
+```
+
+不要给 `public-reader` 授予非公开范围。SSR 的身份则必须针对每次请求验证，不能直接使用此公开身份替代用户身份。
+
+### 事件与编辑历史
+
+默认的 `POST /api/Lark/event` 在未配置时关闭，只支持飞书 Encrypt Key 加密模式。仅在服务端配置 `LARK_EVENT_CONFIG`（JSON，含 `appId` 和 `tenantKey`）、`LARK_EVENT_ENCRYPT_KEY`、`LARK_EVENT_VERIFICATION_TOKEN`，以及前述 CloudBase、多维表格和飞书应用凭据。入口验证原始请求签名、Token、应用、租户与 `BITABLE_DATABASE_CONFIG.tables` 中的 Base/表白名单，再调用同步和历史处理器。
+
+在飞书后台启用事件订阅，将请求地址设为 `https://你的域名/api/Lark/event`，配置相同的 Encrypt Key 和 Verification Token，添加 `drive.file.bitable_record_changed_v1` 事件，并按官方文档开通应用和用户身份所需权限、把应用加入 Base。对每个白名单 Base，使用已认证的飞书客户端调用 `POST drive/v1/files/{fileToken}/subscribe?file_type=bitable` 并检查结果；入口不会自动订阅。配置后用实际记录变更验证投递。
+
+查询 `GET /api/Lark/bitable/edit-history` 前必须有对应记录的读取权限。读取权限也会暴露该记录的历史字段值，设计授权时必须考虑历史敏感信息。权限判断若依赖同步副本，失权后的同步延迟期间可能仍可读取；有实时撤权要求时必须另行查询权威权限数据。
+
+若业务项目自行实现事件入口，也可按以下方式组合；`verifiedEvent` 必须由可信入口验证签名、Token、应用、租户和 Base 后传入：
+
+```ts
+import { getBitableFieldNames } from '../lib/BitableFieldNames';
+import {
+  BitableHistory,
+  handleBitableRecordChanged,
+} from '../lib/BitableHistory';
+import { createConfiguredDatabaseAccess } from '../lib/BitableQuery';
+import {
+  BitableSynchronizer,
+  createLarkRecordReader,
+} from '../lib/BitableSync';
+import { lark } from '../lib/Lark';
+
+const access = createConfiguredDatabaseAccess({ sub: 'internal-sync' });
+if (!access) throw new Error('Database synchronization is not configured');
+
+const history = new BitableHistory(access.database);
+const synchronizer = new BitableSynchronizer({
+  database: access.database,
+  schema: access.schema,
+  readRecord: createLarkRecordReader(lark),
+});
+
+await synchronizer.syncEvent(verifiedEvent);
+await lark.getAccessToken();
+await handleBitableRecordChanged(
+  verifiedEvent,
+  entries => history.insert(entries),
+  (fileToken, tableId) => getBitableFieldNames(lark.client, fileToken, tableId),
+);
+```
+
+同步使用事件中的表 revision 排序并防止旧事件覆盖新事件；飞书记录 API 不提供所读快照的 revision，因此不能保证读取的快照已包含该事件。历史接口接受 `tableId`、`recordId`、可选的 `action`、`createdAfter`（毫秒时间戳）、`pageIndex` 和 `pageSize`。
+
+事件同步不自动导入历史数据，不保证事务、重试、对账或公式即时更新；应自行实施初始化、失败重试和对账。重复事件通过存储幂等处理；入口的短期去重只在当前进程生效，不能替代跨实例的幂等存储。飞书原有代理不经过数据库授权层，启用本功能前还应独立审查代理权限，不能假设数据库策略保护飞书代理。
+
 ## 组件风格
 
 组件与模型遵循 AOP、单一职责和关注点分离；跨组件或横切行为优先复用既有模型、服务及框架组合机制。
@@ -191,7 +324,7 @@ pnpm test
 pnpm build
 ```
 
-- `pnpm test` 执行 Lint-Staged 和 TypeScript 检查；未暂存文件不会因此自动完成 ESLint 检查。代码改动应针对受影响文件运行 `npx eslint <文件...>` 和 `npx prettier --check <文件...>`。
+- `pnpm test` 执行 Lint-Staged、TypeScript 检查和单元测试；未暂存文件不会因此自动完成 ESLint 检查。单元测试也可单独通过 `pnpm test:unit` 运行，使用 SWC register 处理项目的 Stage 3 装饰器。代码改动应针对受影响文件运行 `npx eslint <文件...>` 和 `npx prettier --check <文件...>`。
 - 仅在需要格式化时对目标文件运行 `npx prettier --write <文件...>`；不要为局部改动运行会改写全仓库的命令。
 - 根据变更类型运行相关检查：构建配置、路由、SSR 或部署改动应运行构建；交互或响应式 UI 改动应在浏览器检查关键流程和视口。
 - 若构建成功但静态生成或导出被跳过，不能据退出码断言页面可用；核对预期路由和产物。
@@ -205,6 +338,7 @@ pnpm build
 ```sh
 pnpm dev
 pnpm test
+pnpm test:unit
 pnpm build
 pnpm start
 pnpm lint-all

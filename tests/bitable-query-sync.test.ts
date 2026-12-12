@@ -1,0 +1,407 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import jwt from 'jsonwebtoken';
+import { type Context, HTTPClient } from 'koajax';
+
+import {
+  createConfiguredDatabaseAccess,
+  type DatabaseAccess,
+  queryBitableDatabase,
+  queryBitableRecord,
+} from '../lib/BitableQuery';
+import {
+  BitableSynchronizer,
+  createLarkRecordReader,
+} from '../lib/BitableSync';
+import { CloudBaseClient } from '../lib/CloudBase';
+import { createServerDatabaseReader } from '../lib/ServerDatabase';
+import { createDatabaseHandler } from '../pages/api/database/[...slug]';
+import { apiRequest, nextResponse, response } from './helpers';
+
+const { sign } = jwt;
+
+const schema = [
+  { id: 'table1', fileToken: 'base1', fields: { owner: 'Owner' } },
+];
+
+test('configuration and authorization fail closed', async () => {
+  const previous = process.env.BITABLE_DATABASE_CONFIG;
+  delete process.env.BITABLE_DATABASE_CONFIG;
+  try {
+    assert.equal(createConfiguredDatabaseAccess({ sub: 'alice' }), null);
+  } finally {
+    if (previous !== undefined) process.env.BITABLE_DATABASE_CONFIG = previous;
+  }
+  let calls = 0;
+  const database = new CloudBaseClient({
+    envId: 'test-env',
+    apiKey: 'secret',
+    fetch: async () => {
+      calls++;
+      throw new Error('unexpected network access');
+    },
+  });
+  const access: DatabaseAccess = {
+    database,
+    schema,
+    principal: { id: 'alice' },
+    authorize: () => null,
+  };
+  await assert.rejects(queryBitableRecord('table1', 'record1', access), {
+    status: 403,
+  });
+  access.authorize = () => ({ equal: {} });
+  await assert.rejects(queryBitableDatabase('table1', {}, access), {
+    status: 403,
+  });
+  assert.equal(calls, 0);
+});
+
+test('authorized scope remains mandatory for list and single record queries', async () => {
+  const calls: { url: URL; options: RequestInit }[] = [];
+  const database = new CloudBaseClient({
+    envId: 'test-env',
+    apiKey: 'secret',
+    fetch: async (url, options) => {
+      assert.ok(url instanceof URL);
+      assert.ok(options);
+      calls.push({ url, options });
+
+      return new Response('[]', {
+        status: 200,
+        headers: { 'Content-Range': '*/0' },
+      });
+    },
+  });
+  const access = {
+    database,
+    schema,
+    principal: { id: 'alice' },
+    authorize: () => ({ equal: { owner: 'alice' } }),
+  };
+  assert.deepEqual(
+    await queryBitableDatabase(
+      'table1',
+      { filter: { equal: { owner: 'bob' } } },
+      access,
+    ),
+    { pageData: [], totalCount: 0 },
+  );
+  assert.equal(await queryBitableRecord('table1', 'record1', access), null);
+  for (const { url, options } of calls) {
+    assert.equal(url.searchParams.get('file_token'), 'eq.base1');
+    assert.equal(url.searchParams.get('table_id'), 'eq.table1');
+    assert.equal(url.searchParams.get('deleted'), 'eq.false');
+    assert.equal(url.searchParams.get('and'), '(search->>owner.eq."alice")');
+    assert.equal(
+      new Headers(options.headers).get('Authorization'),
+      'Bearer secret',
+    );
+  }
+  assert.deepEqual(calls[0].url.searchParams.getAll('search->>owner'), [
+    'eq.bob',
+  ]);
+  assert.equal(calls[1].url.searchParams.get('record_id'), 'eq.record1');
+});
+
+test('authorization cannot be replaced by same-field filters and quotes special values', async () => {
+  const requests: URL[] = [];
+  const owner = 'a,"\\).or(record_id.eq.attacker';
+  const database = new CloudBaseClient({
+    envId: 'test-env',
+    apiKey: 'secret',
+    fetch: async url => {
+      assert.ok(url instanceof URL);
+      requests.push(url);
+
+      return new Response('[]', { headers: { 'Content-Range': '*/0' } });
+    },
+  });
+  const access: DatabaseAccess = {
+    database,
+    schema,
+    principal: { id: 'alice' },
+    authorize: () => ({ equal: { owner, id: 'record,1' } }),
+  };
+  await queryBitableDatabase(
+    'table1',
+    { filter: { equal: { owner: 'attacker', id: 'record2' } } },
+    access,
+  );
+  await queryBitableRecord('table1', 'record2', access);
+  for (const request of requests) {
+    assert.equal(
+      request.searchParams.get('and'),
+      '(search->>owner.eq."a,\\"\\\\).or(record_id.eq.attacker",record_id.eq."record,1")',
+    );
+    assert.equal(request.searchParams.get('record_id'), 'eq.record2');
+  }
+  assert.equal(requests[0].searchParams.get('search->>owner'), 'eq.attacker');
+  assert.equal(requests[1].searchParams.has('search->>owner'), false);
+  access.authorize = () => ({ equal: { owner: 'alice\n,record_id.eq.x' } });
+  await assert.rejects(queryBitableRecord('table1', 'record2', access), {
+    status: 403,
+  });
+  assert.equal(requests.length, 2);
+});
+
+test('configured grants bind a verified principal to one table', async () => {
+  const keys = [
+    'BITABLE_DATABASE_CONFIG',
+    'CLOUDBASE_ENV_ID',
+    'CLOUDBASE_API_KEY',
+  ];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  process.env.CLOUDBASE_ENV_ID = 'test-env';
+  process.env.CLOUDBASE_API_KEY = 'secret';
+  process.env.BITABLE_DATABASE_CONFIG = JSON.stringify({
+    tables: schema,
+    grants: [
+      {
+        principalId: 'alice',
+        tableId: 'table1',
+        scope: { equal: { owner: 'alice' } },
+      },
+    ],
+  });
+  try {
+    const alice = createConfiguredDatabaseAccess({ sub: 'alice' });
+    const bob = createConfiguredDatabaseAccess({ sub: 'bob' });
+    assert.ok(alice);
+    assert.ok(bob);
+    assert.deepEqual(await alice.authorize(alice.principal, schema[0]), {
+      equal: { owner: 'alice' },
+    });
+    assert.equal(await bob.authorize(bob.principal, schema[0]), null);
+    assert.equal(createConfiguredDatabaseAccess({}), null);
+  } finally {
+    for (const key of keys)
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+  }
+});
+
+test('database API rejects invalid JWT before resolving access', async () => {
+  let calls = 0;
+  const handler = createDatabaseHandler({
+    jwtSecret: 'server-secret',
+    createAccess: () => {
+      calls++;
+
+      return null;
+    },
+  });
+  const result = response();
+  await handler(
+    apiRequest({
+      method: 'GET',
+      headers: { authorization: `Bearer ${sign({ sub: 'alice' }, 'wrong')}` },
+      cookies: {},
+      query: { slug: ['table1'] },
+    }),
+    nextResponse(result),
+  );
+  assert.equal(result.statusCode, 401);
+  assert.equal(calls, 0);
+});
+
+test('ServerDatabase reader binds list and record queries to the same identity', async () => {
+  const calls: URL[] = [];
+  const row = {
+    record_id: 'record1',
+    fields: { owner: 'alice' },
+    metadata: { created_by: { id: 'alice' }, created_time: 1 },
+  };
+  const database = new CloudBaseClient({
+    envId: 'test-env',
+    apiKey: 'secret',
+    fetch: async url => {
+      assert.ok(url instanceof URL);
+      const request = url;
+      calls.push(request);
+
+      return new Response(JSON.stringify([row]), {
+        headers: { 'Content-Range': '0-0/1' },
+      });
+    },
+  });
+  const access: DatabaseAccess = {
+    database,
+    schema,
+    principal: { id: 'alice' },
+    authorize: principal => ({ equal: { owner: principal.id } }),
+  };
+  const reader = createServerDatabaseReader(access);
+  const list = await reader.list('table1', {});
+  const record = await reader.get('table1', 'record1');
+  assert.equal(list.pageData[0].record_id, 'record1');
+  assert.equal(record.record_id, 'record1');
+  assert.equal(list.totalCount, 1);
+  assert.equal(calls.length, 2);
+  for (const request of calls)
+    assert.equal(
+      request.searchParams.get('and'),
+      '(search->>owner.eq."alice")',
+    );
+});
+
+interface SyncWrite {
+  p_version: number;
+  p_deleted: boolean;
+  p_fields: Record<string, unknown>;
+}
+
+test('sync uses event revisions for duplicate and out-of-order updates and deletes', async () => {
+  const writes: SyncWrite[] = [];
+  const state: { stored?: SyncWrite } = {};
+  const database = new CloudBaseClient({
+    envId: 'test-env',
+    apiKey: 'secret',
+    fetch: async (url, options) => {
+      assert.ok(url instanceof URL);
+      assert.ok(options);
+      if (options.method === 'GET') {
+        assert.equal(url.pathname, '/v1/rdb/rest/bitable_records');
+
+        return new Response(
+          JSON.stringify(
+            state.stored ? [{ version: state.stored.p_version }] : [],
+          ),
+        );
+      }
+      assert.equal(url.pathname, '/v1/rdb/rest/rpc/sync_bitable_record');
+      assert.ok(typeof options.body === 'string');
+      const row = JSON.parse(options.body) as SyncWrite;
+      writes.push(row);
+      // Model the SQL ON CONFLICT version predicate; this is not a PostgreSQL test.
+      if (!state.stored || state.stored.p_version < row.p_version)
+        state.stored = row;
+
+      return new Response(null, { status: 204 });
+    },
+  });
+  let owner = 'alice';
+  let sourceExists = true;
+  const synchronizer = new BitableSynchronizer({
+    database,
+    schema,
+    readRecord: async (_table, id) => {
+      if (!sourceExists) throw new Error('record deleted');
+
+      return {
+        record_id: id,
+        created_by: {
+          id: 'creator',
+          name: 'Creator',
+          en_name: 'Creator',
+          email: '',
+          enterprise_email: '',
+          avatar_url: '',
+        },
+        created_time: 1,
+        fields: { Owner: owner },
+      };
+    },
+  });
+  const change = {
+    fileToken: 'base1',
+    tableId: 'table1',
+    recordId: 'record1',
+    version: 9,
+    deleted: false,
+  };
+  await synchronizer.sync(change);
+  await synchronizer.sync(change);
+  await synchronizer.sync({ ...change, version: 7, deleted: true });
+  assert.equal(state.stored?.p_deleted, false);
+  await synchronizer.sync({ ...change, version: 10, deleted: true });
+  sourceExists = false;
+  await synchronizer.sync(change);
+  await synchronizer.sync({ ...change, version: 10, deleted: true });
+  assert.equal(state.stored?.p_deleted, true);
+  assert.equal(state.stored?.p_version, 10);
+  owner = 'bob';
+  sourceExists = true;
+  await synchronizer.sync({ ...change, version: 11 });
+  assert.equal(state.stored?.p_deleted, false);
+  assert.equal(state.stored?.p_version, 11);
+  assert.deepEqual(state.stored?.p_fields, { owner: 'bob' });
+  assert.deepEqual(writes[0].p_fields, { owner: 'alice' });
+  assert.deepEqual(writes[2].p_fields, {});
+});
+
+test('same-revision actions are folded to the final action per record', async () => {
+  const writes: SyncWrite[] = [];
+  let reads = 0;
+  const database = new CloudBaseClient({
+    envId: 'test-env',
+    apiKey: 'secret',
+    fetch: async (_url, options) => {
+      assert.ok(options);
+      assert.ok(typeof options.body === 'string');
+      writes.push(JSON.parse(options.body) as SyncWrite);
+
+      return new Response(null, { status: 204 });
+    },
+  });
+  const synchronizer = new BitableSynchronizer({
+    database,
+    schema,
+    readRecord: async () => {
+      reads++;
+      throw new Error('A final deletion must not read the record');
+    },
+  });
+  await synchronizer.syncEvent({
+    event: {
+      file_token: 'base1',
+      table_id: 'table1',
+      revision: 12,
+      action_list: [
+        { record_id: 'record1', action: 'record_edited' },
+        { record_id: 'record1', action: 'record_deleted' },
+      ],
+    },
+  });
+  assert.equal(reads, 0);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].p_deleted, true);
+  assert.equal(writes[0].p_version, 12);
+});
+
+test('standard Lark record reader requests automatic fields and propagates errors', async () => {
+  let path: string | undefined;
+  let success = true;
+  let tokens = 0;
+  const client = new HTTPClient();
+  client.use(({ request, response }: Context) => {
+    path = String(request.path);
+    response.status = 200;
+    response.body = success
+      ? {
+          code: 0,
+          data: { record: { record_id: 'record1', fields: {} } },
+        }
+      : { code: 1254043 };
+  });
+  const reader = createLarkRecordReader({
+    async getAccessToken() {
+      tokens++;
+
+      return 'token';
+    },
+    client,
+  });
+  assert.equal((await reader(schema[0], 'record1')).record_id, 'record1');
+  assert.equal(
+    path,
+    'bitable/v1/apps/base1/tables/table1/records/record1?automatic_fields=true&text_field_as_array=false',
+  );
+  success = false;
+  await assert.rejects(
+    reader(schema[0], 'record1'),
+    /Lark record query failed/,
+  );
+  assert.equal(tokens, 2);
+});

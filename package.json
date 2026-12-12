@@ -54,6 +54,8 @@
   },
   "devDependencies": {
     "@softonus/prettier-plugin-duplicate-remover": "^1.1.2",
+    "@swc-node/register": "^1.12.1",
+    "@swc/core": "^1.16.30",
     "@types/formidable": "^3.5.1",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/koa": "^3.0.6",
@@ -64,7 +66,6 @@
     "eslint": "^10.17.0",
     "eslint-idea2app-next-js": "^0.1.1",
     "husky": "^9.1.7",
-    "jiti": "^2.7.0",
     "lint-staged": "^17.7.0",
     "prettier": "^3.10.2",
     "prettier-plugin-css-order": "^2.2.0",
@@ -91,7 +92,8 @@
     "dev": "next dev --webpack",
     "build": "cross-env CI=true  next build --webpack",
     "start": "next start",
-    "test": "lint-staged  &&  tsc --noEmit",
+    "test": "lint-staged  &&  tsc --noEmit  &&  pnpm test:unit",
+    "test:unit": "cross-env SWCRC=1 SWC_CONFIG_FILE=tests/swc.json NEXT_PUBLIC_LARK_WIKI_URL=https://example.test/wiki/example node --require @swc-node/register --test tests/*.test.ts",
     "pack-image": "docker build -t idea2app/lark-next-bootstrap-ts:latest .",
     "container": "docker rm -f lark-next-bootstrap-ts  &&  docker run --name lark-next-bootstrap-ts -p 3000:3000 -d idea2app/lark-next-bootstrap-ts:latest"
   }
