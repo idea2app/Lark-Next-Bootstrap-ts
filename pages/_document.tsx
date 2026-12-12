@@ -34,7 +34,7 @@ export default class CustomDocument extends Document<CustomDocumentProps> {
 
           <link
             rel="stylesheet"
-            href="https://unpkg.com/bootstrap@6.0.0-alpha.1/dist/css/bootstrap.min.css"
+            href="https://unpkg.com/bootstrap@6.0.0-alpha.2/dist/css/bootstrap.min.css"
           />
           <link
             rel="stylesheet"
@@ -42,11 +42,11 @@ export default class CustomDocument extends Document<CustomDocumentProps> {
           />
           <link
             rel="stylesheet"
-            href="https://unpkg.com/idea-react@3.0.0-rc.3/dist/style.css"
+            href="https://unpkg.com/idea-react@3.0.0-rc.8/dist/style.css"
           />
           <link
             rel="stylesheet"
-            href="https://unpkg.com/mobx-restful-table@3.0.0-rc.3/dist/index.css"
+            href="https://unpkg.com/mobx-restful-table@3.0.0-rc.4/dist/index.css"
           />
         </Head>
 

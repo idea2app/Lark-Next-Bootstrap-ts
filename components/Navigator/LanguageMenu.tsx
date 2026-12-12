@@ -1,4 +1,4 @@
-import { Combobox, ComboboxOption } from 'idea-react';
+import { ButtonCombobox, ComboboxOption } from 'idea-react';
 import { observer } from 'mobx-react';
 import { FC, useContext } from 'react';
 
@@ -8,7 +8,7 @@ const LanguageMenu: FC = observer(() => {
   const i18n = useContext(I18nContext);
 
   return (
-    <Combobox
+    <ButtonCombobox
       name="language"
       value={i18n.currentLanguage}
       onChange={value =>
@@ -20,7 +20,7 @@ const LanguageMenu: FC = observer(() => {
           {name}
         </ComboboxOption>
       ))}
-    </Combobox>
+    </ButtonCombobox>
   );
 });
 
