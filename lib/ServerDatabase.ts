@@ -3,6 +3,7 @@ import type { AbstractClass } from 'web-utility';
 
 import type { DatabaseTable } from '../models/Database';
 import type { DatabaseQuery, DatabaseRecord } from '../shared/Database';
+import type { Page } from '../shared/utility';
 import {
   type DatabaseAccess,
   DatabaseError,
@@ -11,27 +12,22 @@ import {
 } from './BitableQuery';
 
 export interface ServerDatabaseReader {
-  list(
-    tableId: string,
-    query: DatabaseQuery,
-  ): Promise<{ pageData: DatabaseRecord[]; totalCount: number }>;
+  list(tableId: string, query: DatabaseQuery): Promise<Page<DatabaseRecord>>;
   get(tableId: string, id: string): Promise<DatabaseRecord>;
 }
 
-export function createServerDatabaseReader(
+export const createServerDatabaseReader = (
   access: DatabaseAccess,
-): ServerDatabaseReader {
-  return {
-    list: (tableId, query) => queryBitableDatabase(tableId, query, access),
-    async get(tableId, id) {
-      const record = await queryBitableRecord(tableId, id, access);
+): ServerDatabaseReader => ({
+  list: (tableId, query) => queryBitableDatabase(tableId, query, access),
+  async get(tableId, id) {
+    const record = await queryBitableRecord(tableId, id, access);
 
-      if (!record) throw new DatabaseError('Database record not found', 404);
+    if (!record) throw new DatabaseError('Database record not found', 404);
 
-      return record;
-    },
-  };
-}
+    return record;
+  },
+});
 
 type DatabaseModel<D extends DataObject> = InstanceType<
   ReturnType<typeof DatabaseTable<D>>

@@ -8,6 +8,7 @@ import type {
   DatabaseQuery,
   DatabaseRecord,
 } from '../shared/Database';
+import type { Page } from '../shared/utility';
 import { API_Host } from './configuration';
 
 export const databaseClient = new HTTPClient({
@@ -27,24 +28,19 @@ export function DatabaseTable<D extends DataObject>() {
         filter: query.filter && JSON.stringify(query.filter),
         sort: query.sort && JSON.stringify(query.sort),
       });
-      const { body } = await databaseClient.get<{
-        pageData: DatabaseRecord[];
-        totalCount: number;
-      }>(`${encodeURIComponent(this.tableId)}?${params}`);
+      const { body } = await databaseClient.get<Page<DatabaseRecord>>(
+        `${this.tableId}?${params}`,
+      );
 
-      if (!body) throw new Error('Empty database query response');
-
-      return body;
+      return body!;
     }
 
     protected async queryRecord(id: string) {
       const { body } = await databaseClient.get<DatabaseRecord>(
-        `${encodeURIComponent(this.tableId)}/${encodeURIComponent(id)}`,
+        `${this.tableId}/${id}`,
       );
 
-      if (!body) throw new Error('Empty database record response');
-
-      return body;
+      return body!;
     }
 
     @toggle('downloading')
@@ -58,7 +54,7 @@ export function DatabaseTable<D extends DataObject>() {
       pageIndex: number,
       pageSize: number,
       filter: Filter<D>,
-    ): Promise<{ pageData: D[]; totalCount: number }> => {
+    ): Promise<Page<D>> => {
       const { pageData, totalCount } = await this.queryDatabase({
         filter: this.databaseFilter(filter),
         sort: this.sort,

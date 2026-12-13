@@ -20,8 +20,6 @@ export class EditHistoryModel extends ListModel<
       `${this.baseURI}?${buildURLData({ ...filter, pageIndex, pageSize })}`,
     );
 
-    if (!body) throw new Error('The edit history API returned no data');
-
-    return body;
+    return body!;
   }
 }

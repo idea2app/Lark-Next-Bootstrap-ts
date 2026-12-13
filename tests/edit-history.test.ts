@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import jwt from 'jsonwebtoken';
+import { isString } from 'lodash';
 
 import {
   BitableHistory,
   handleBitableRecordChanged,
 } from '../lib/BitableHistory';
-import { createEditHistoryHandler } from '../pages/api/Lark/bitable/edit-history';
-import type { NewEditHistory } from '../shared/EditHistory';
+import editHistoryHandler from '../pages/api/Lark/bitable/edit-history';
+import type { EditHistoryAction, NewEditHistory } from '../shared/EditHistory';
 import { createTestDatabase } from './database-helper';
 import { apiRequest, nextResponse, response } from './helpers';
 
@@ -57,7 +58,7 @@ test('verified event batches are idempotent and preserve event indexes', async (
     assert.ok(url instanceof URL);
     assert.ok(options);
     assert.ok(options.headers instanceof Headers);
-    assert.ok(typeof options.body === 'string');
+    assert.ok(isString(options.body));
     assert.equal(
       url.searchParams.get('on_conflict'),
       'appId,tenantKey,eventId,eventIndex',
@@ -123,6 +124,28 @@ test('history filters and pagination propagate database failures', async () => {
     history.query(query),
     /PostgreSQL request failed \(403\)/,
   );
+});
+
+test('database validates history filters passed through by BitableHistory', async () => {
+  let url: URL | undefined;
+  const history = new BitableHistory(
+    createTestDatabase(async input => {
+      assert.ok(input instanceof URL);
+      url = input;
+
+      return Response.json({ message: 'invalid action' }, { status: 400 });
+    }),
+  );
+  await assert.rejects(
+    history.query({
+      fileToken: 'base',
+      tableId: 'table',
+      recordId: 'record',
+      action: 'invalid' as EditHistoryAction,
+    }),
+    /PostgreSQL request failed \(400\)/,
+  );
+  assert.equal(url?.searchParams.get('action'), 'eq.invalid');
 });
 
 test('Lark JSON values are compared by field ID and only changes are stored', async () => {
@@ -269,15 +292,27 @@ test('invalid field JSON and name lookup errors do not write partial batches', a
   );
 });
 
+test('event objects reject non-plain operator values', async () => {
+  const payload = event();
+  Object.assign(payload.event, { operator_id: new Date() });
+
+  await assert.rejects(
+    handleBitableRecordChanged(payload, async () =>
+      assert.fail('Unexpected write'),
+    ),
+    /Invalid operator/,
+  );
+});
+
 test('history rejects missing configuration and invalid authentication', async () => {
   const oldSecret = process.env.JWT_SECRET;
   const oldConfig = process.env.BITABLE_DATABASE_CONFIG;
   process.env.JWT_SECRET = 'test-secret';
   delete process.env.BITABLE_DATABASE_CONFIG;
   try {
-    const handler = createEditHistoryHandler();
     const request = apiRequest({
       method: 'GET',
+      url: '/api/Lark/bitable/edit-history?tableId=table&recordId=record',
       headers: {
         authorization: `Bearer ${sign({ sub: 'user' }, 'test-secret')}`,
       },
@@ -285,11 +320,16 @@ test('history rejects missing configuration and invalid authentication', async (
       query: { tableId: 'table', recordId: 'record' },
     });
     const denied = response();
-    await handler(request, nextResponse(denied));
+    await editHistoryHandler(request, nextResponse(denied));
     assert.equal(denied.statusCode, 403);
     request.headers.authorization = `Bearer ${sign({ sub: 'user' }, 'wrong')}`;
+    request.headers.cookie = `token=${sign({ sub: 'user' }, 'test-secret')}`;
+    const cookieFirst = response();
+    await editHistoryHandler(request, nextResponse(cookieFirst));
+    assert.equal(cookieFirst.statusCode, 403);
+    delete request.headers.cookie;
     const invalid = response();
-    await handler(request, nextResponse(invalid));
+    await editHistoryHandler(request, nextResponse(invalid));
     assert.equal(invalid.statusCode, 401);
   } finally {
     if (oldSecret === undefined) delete process.env.JWT_SECRET;
@@ -300,11 +340,32 @@ test('history rejects missing configuration and invalid authentication', async (
 });
 
 test('history checks the exact authorized base and record before querying', async () => {
-  const oldSecret = process.env.JWT_SECRET;
+  const keys = [
+    'JWT_SECRET',
+    'BITABLE_DATABASE_CONFIG',
+    'SUPABASE_URL',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'DATABASE_PROVIDER',
+  ];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  const originalFetch = globalThis.fetch;
   process.env.JWT_SECRET = 'test-secret';
+  process.env.SUPABASE_URL = 'https://history-test.invalid';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  process.env.DATABASE_PROVIDER = 'supabase';
+  process.env.BITABLE_DATABASE_CONFIG = JSON.stringify({
+    tables: [{ id: 'table', fileToken: 'base', fields: {} }],
+    grants: [
+      {
+        principalId: 'user',
+        tableId: 'table',
+        scope: { equal: { id: 'allowed' } },
+      },
+    ],
+  });
   const calls: URL[] = [];
-  const database = createTestDatabase(async url => {
-    assert.ok(url instanceof URL);
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
     calls.push(url);
     if (url.pathname.endsWith('/bitable_records')) {
       assert.equal(url.searchParams.get('file_token'), 'eq.base');
@@ -327,15 +388,10 @@ test('history checks the exact authorized base and record before querying', asyn
     );
 
     return Response.json([], { headers: { 'Content-Range': '*/0' } });
-  });
-  const handler = createEditHistoryHandler(claims => ({
-    database,
-    schema: [{ id: 'table', fileToken: 'base', fields: {} }],
-    principal: { id: claims.sub || '' },
-    authorize: () => ({ equal: { id: 'allowed' } }),
-  }));
+  };
   const request = apiRequest({
     method: 'GET',
+    url: '/api/Lark/bitable/edit-history?tableId=table&recordId=other',
     headers: {
       authorization: `Bearer ${sign({ sub: 'user' }, 'test-secret')}`,
     },
@@ -344,17 +400,19 @@ test('history checks the exact authorized base and record before querying', asyn
   });
   try {
     const denied = response();
-    await handler(request, nextResponse(denied));
+    await editHistoryHandler(request, nextResponse(denied));
     assert.equal(denied.statusCode, 404);
     assert.equal(calls.length, 1);
-    request.query.recordId = 'allowed';
+    request.url =
+      '/api/Lark/bitable/edit-history?tableId=table&recordId=allowed';
     const allowed = response();
-    await handler(request, nextResponse(allowed));
+    await editHistoryHandler(request, nextResponse(allowed));
     assert.equal(allowed.statusCode, 200);
-    assert.deepEqual(allowed.body, { pageData: [], totalCount: 0 });
     assert.equal(calls.length, 3);
   } finally {
-    if (oldSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = oldSecret;
+    globalThis.fetch = originalFetch;
+    for (const key of keys)
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
   }
 });

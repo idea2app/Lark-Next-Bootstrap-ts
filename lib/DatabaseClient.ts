@@ -1,5 +1,10 @@
 import cloudbase from '@cloudbase/js-sdk';
 import { createClient } from '@supabase/supabase-js';
+import lodash from 'lodash';
+
+import { isNonEmptyString } from '../shared/utility.ts';
+
+const { isObject } = lodash;
 
 interface DatabaseResult {
   data: unknown;
@@ -29,19 +34,19 @@ export interface DatabaseClient {
   rpc(name: string, args: object): PromiseLike<DatabaseResult>;
 }
 
+const isDatabaseClient = (client: unknown): client is DatabaseClient =>
+  isObject(client) &&
+  'from' in client &&
+  typeof client.from === 'function' &&
+  'rpc' in client &&
+  typeof client.rpc === 'function';
+
 export function compatibleDatabase(client: unknown): DatabaseClient {
-  if (
-    !client ||
-    typeof client !== 'object' ||
-    !('from' in client) ||
-    typeof client.from !== 'function' ||
-    !('rpc' in client) ||
-    typeof client.rpc !== 'function'
-  )
+  if (!isDatabaseClient(client))
     throw new TypeError('Invalid PostgreSQL SDK client');
 
   // CloudBase's published rdb type describes MySQL rather than its PostgreSQL client.
-  return client as DatabaseClient;
+  return client;
 }
 
 export function checkedDatabaseResult(result: DatabaseResult): DatabaseResult {
@@ -72,13 +77,15 @@ export function createDatabaseClient(
     provider === 'supabase'
       ? env.SUPABASE_SERVICE_ROLE_KEY
       : env.CLOUDBASE_API_KEY;
-  if (!url?.trim() || !secret?.trim())
+
+  if (!isNonEmptyString(url) || !isNonEmptyString(secret))
     throw new Error(`Missing ${provider} configuration`);
+
   if (provider === 'cloudbase' && !/^[a-zA-Z0-9-]+$/.test(url))
     throw new Error('Invalid cloudbase configuration');
 
   const key = JSON.stringify([provider, url, secret]);
-  if (cached?.key === key) return cached.client;
+  if (key === cached?.key) return cached.client;
 
   const client =
     provider === 'supabase'

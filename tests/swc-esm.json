@@ -1,0 +1,11 @@
+{
+  "jsc": {
+    "parser": { "syntax": "typescript", "decorators": true },
+    "target": "es2022",
+    "transform": {
+      "decoratorVersion": "2022-03",
+      "useDefineForClassFields": true
+    }
+  },
+  "module": { "type": "es6" }
+}

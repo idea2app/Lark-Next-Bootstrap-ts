@@ -1,3 +1,4 @@
+import { isPlainObject, isString } from 'lodash';
 import type { TableCellValue } from 'mobx-lark';
 
 import type {
@@ -37,16 +38,9 @@ interface ConfiguredGrant {
   scope: DatabaseScope;
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isStringMap(value: unknown): value is Record<string, string> {
-  return (
-    isObject(value) &&
-    Object.values(value).every(item => typeof item === 'string' && !!item)
-  );
-}
+const isStringMap = (value: unknown): value is Record<string, string> =>
+  isPlainObject(value) &&
+  Object.values(value).every(item => isString(item) && !!item);
 
 /**
  * Claims MUST be verified by the caller. The optional JSON configuration
@@ -57,30 +51,31 @@ export function createConfiguredDatabaseAccess(
 ): DatabaseAccess | null {
   const config = process.env.BITABLE_DATABASE_CONFIG;
   if (!config) return null;
+
   const data: unknown = JSON.parse(config);
   if (
-    !isObject(data) ||
+    !isPlainObject(data) ||
     !Array.isArray(data.tables) ||
     !Array.isArray(data.grants)
   )
     throw new Error('Invalid database configuration');
+
   const schema: BitableTableDefinition[] = data.tables.map((table: unknown) => {
     if (
-      !isObject(table) ||
-      typeof table.id !== 'string' ||
+      !isPlainObject(table) ||
+      !isString(table.id) ||
       !table.id ||
-      typeof table.fileToken !== 'string' ||
+      !isString(table.fileToken) ||
       !table.fileToken ||
-      !isStringMap(table.fields) ||
-      Object.entries(table.fields).some(
-        ([key, value]) =>
-          !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key) ||
-          key === 'id' ||
-          typeof value !== 'string' ||
-          !value,
-      )
+      !isStringMap(table.fields)
     )
       throw new Error('Invalid database table configuration');
+
+    const invalidField = Object.entries(table.fields).some(
+      ([key, value]) =>
+        !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key) || key === 'id' || !value,
+    );
+    if (invalidField) throw new Error('Invalid database table configuration');
 
     return {
       id: table.id,
@@ -90,48 +85,49 @@ export function createConfiguredDatabaseAccess(
   });
   if (new Set(schema.map(table => table.id)).size !== schema.length)
     throw new Error('Duplicate database table');
+
   const grants: ConfiguredGrant[] = data.grants.map((grant: unknown) => {
     if (
-      !isObject(grant) ||
-      typeof grant.principalId !== 'string' ||
+      !isPlainObject(grant) ||
+      !isString(grant.principalId) ||
       !grant.principalId ||
-      typeof grant.tableId !== 'string' ||
-      !schema.some(table => table.id === grant.tableId) ||
-      !isObject(grant.scope)
+      !isString(grant.tableId) ||
+      !isPlainObject(grant.scope)
     )
       throw new Error('Invalid database grant');
+
+    const table = schema.find(candidate => candidate.id === grant.tableId);
+    if (!table) throw new Error('Invalid database grant');
+
     const { scope } = grant;
-    if (scope.all === true && Object.keys(scope).length === 1)
+    const isAllRecordsScope =
+      scope.all === true && Object.keys(scope).length === 1;
+    if (isAllRecordsScope)
       return {
         principalId: grant.principalId,
         tableId: grant.tableId,
         scope: { all: true },
       };
-    if (
-      Object.keys(scope).length !== 1 ||
-      !isStringMap(scope.equal) ||
-      !Object.keys(scope.equal).length ||
-      Object.entries(scope.equal).some(
-        ([key, value]) =>
-          (key !== 'id' &&
-            !Object.hasOwn(
-              schema.find(table => table.id === grant.tableId)!.fields,
-              key,
-            )) ||
-          typeof value !== 'string' ||
-          !value,
-      )
-    )
+    const equalScope = scope.equal,
+      hasOnlyEqualScope = Object.keys(scope).length === 1;
+    if (!hasOnlyEqualScope || !isStringMap(equalScope))
+      throw new Error('Invalid database grant');
+
+    const hasEqualFields = Object.keys(equalScope).length > 0,
+      hasAllowedEqualFields = Object.entries(equalScope).every(
+        ([key]) => key === 'id' || Object.hasOwn(table.fields, key),
+      );
+    if (!hasEqualFields || !hasAllowedEqualFields)
       throw new Error('Invalid database grant');
 
     return {
       principalId: grant.principalId,
       tableId: grant.tableId,
-      scope: { equal: scope.equal },
+      scope: { equal: equalScope },
     };
   });
-  const id = typeof claims.sub === 'string' ? claims.sub : claims.id;
-  if (typeof id !== 'string' || !id) return null;
+  const id = isString(claims.sub) ? claims.sub : claims.id;
+  if (!isString(id) || !id) return null;
 
   return {
     database: createDatabaseClient(),
@@ -165,7 +161,7 @@ interface StoredRecord {
 
 function entries(value: unknown): [string, unknown][] {
   if (value === undefined) return [];
-  if (!value || typeof value !== 'object' || Array.isArray(value))
+  if (!isPlainObject(value))
     throw new DatabaseError('Invalid query object', 400);
 
   return Object.entries(value);
@@ -173,11 +169,12 @@ function entries(value: unknown): [string, unknown][] {
 
 function scalar(value: unknown): string {
   if (
-    typeof value !== 'string' &&
+    !isString(value) &&
     typeof value !== 'number' &&
     typeof value !== 'boolean'
   )
     throw new DatabaseError('Invalid filter value', 400);
+
   if (typeof value === 'number' && !Number.isFinite(value))
     throw new DatabaseError('Invalid filter value', 400);
 
@@ -199,7 +196,7 @@ const like = (value: string) => `%${value.replace(/[\\%_*]/g, '\\$&')}%`;
 const quoted = (value: string) => `"${value.replace(/[\\"]/g, '\\$&')}"`;
 
 function recordOf(row: StoredRecord): DatabaseRecord {
-  if (!row || typeof row.record_id !== 'string' || !row.fields || !row.metadata)
+  if (!row || !isString(row.record_id) || !row.fields || !row.metadata)
     throw new Error('Invalid database record');
 
   return {
@@ -214,19 +211,23 @@ async function prepare(tableId: string, access: DatabaseAccess) {
   const matches = access.schema.filter(table => table.id === tableId);
   if (matches.length !== 1)
     throw new DatabaseError('Unknown database table', 404);
+
   const [table] = matches;
   if (!table.fileToken || !access.principal?.id)
     throw new DatabaseError('Database access denied', 403);
+
   const scope = await access.authorize(access.principal, table);
   if (!scope) throw new DatabaseError('Database access denied', 403);
+
   let predicates: string[] = [];
   if (scope.all !== true) {
     const conditions = entries(scope.equal);
     if (!conditions.length)
       throw new DatabaseError('Database access denied', 403);
+
     predicates = conditions.map(([field, value]) => {
       if (
-        typeof value !== 'string' ||
+        !isString(value) ||
         !value ||
         Array.from(value).some(character => {
           const code = character.charCodeAt(0);
@@ -250,29 +251,34 @@ export async function queryBitableDatabase(
 ) {
   const { table, predicates } = await prepare(tableId, access);
   const { page = 1, size = 10, filter = {}, sort = {} } = query;
-  if (
+  const invalidPagination =
     !Number.isSafeInteger(page) ||
     page < 1 ||
     !Number.isSafeInteger(size) ||
     size < 1 ||
     size > 100 ||
-    !Number.isSafeInteger(page * size - 1)
-  )
-    throw new DatabaseError('Invalid pagination', 400);
+    !Number.isSafeInteger(page * size - 1);
+
+  if (invalidPagination) throw new DatabaseError('Invalid pagination', 400);
+
   if (entries(filter).some(([key]) => !['all', 'any', 'equal'].includes(key)))
     throw new DatabaseError('Invalid filter', 400);
+
   let request = access.database
     .from('bitable_records')
     .select('record_id,fields,metadata', { count: 'exact' })
     .eq('table_id', table.id)
     .eq('file_token', table.fileToken)
     .eq('deleted', false);
+
   for (const [field, value] of entries(filter.all))
     for (const item of Array.isArray(value) ? value : [value])
       request = request.ilike(column(field, table), like(scalar(item)));
+
   for (const [field, value] of entries(filter.equal))
     for (const item of Array.isArray(value) ? value : [value])
       request = request.eq(column(field, table), scalar(item));
+
   const alternatives = entries(filter.any).flatMap(([field, value]) =>
     (Array.isArray(value) ? value : [value]).map(
       item => `${column(field, table)}.ilike.${quoted(like(scalar(item)))}`,
@@ -283,19 +289,21 @@ export async function queryBitableDatabase(
       `and(${[...predicates, ...(alternatives.length ? [`or(${alternatives.join(',')})`] : [])].join(',')})`,
     );
   else if (alternatives.length) request = request.or(alternatives.join(','));
+
   for (const [field, direction] of entries(sort)) {
     if (direction !== 'ASC' && direction !== 'DESC')
       throw new DatabaseError('Invalid sort direction', 400);
+
     request = request.order(column(field, table), {
       ascending: direction === 'ASC',
     });
   }
   const offset = (page - 1) * size;
-  const { data, count } = checkedDatabaseResult(
-    await request
+  const end = offset + size - 1,
+    result = await request
       .order('record_id', { ascending: true })
-      .range(offset, offset + size - 1),
-  );
+      .range(offset, end);
+  const { data, count } = checkedDatabaseResult(result);
   if (!Array.isArray(data) || count === null || !Number.isSafeInteger(count))
     throw new Error('Invalid database query result');
 
@@ -311,7 +319,9 @@ export async function queryBitableRecord(
   access: DatabaseAccess,
 ) {
   if (!id) throw new DatabaseError('Invalid record ID', 400);
+
   const { table, predicates } = await prepare(tableId, access);
+
   let request = access.database
     .from('bitable_records')
     .select('record_id,fields,metadata')
@@ -319,8 +329,11 @@ export async function queryBitableRecord(
     .eq('file_token', table.fileToken)
     .eq('deleted', false)
     .eq('record_id', id);
+
   if (predicates.length) request = request.or(`and(${predicates.join(',')})`);
+
   const { data } = checkedDatabaseResult(await request.limit(1));
+
   if (!Array.isArray(data) || data.length > 1)
     throw new Error('Invalid database query result');
 

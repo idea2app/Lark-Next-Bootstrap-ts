@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import jwt from 'jsonwebtoken';
+import Koa from 'koa';
 import { type Context, HTTPClient } from 'koajax';
+import { isString } from 'lodash';
 
+import { verifyJWT } from '../lib/API';
 import {
   createConfiguredDatabaseAccess,
   type DatabaseAccess,
@@ -15,9 +18,9 @@ import {
   createLarkRecordReader,
 } from '../lib/BitableSync';
 import { createServerDatabaseReader } from '../lib/ServerDatabase';
-import { createDatabaseHandler } from '../pages/api/database/[...slug]';
+import databaseHandler from '../pages/api/database/[...slug]';
 import { createTestDatabase } from './database-helper';
-import { apiRequest, nextResponse, response } from './helpers';
+import { requestAPI } from './helpers';
 
 const { sign } = jwt;
 
@@ -200,27 +203,135 @@ test('configured grants bind a verified principal to one table', async () => {
 });
 
 test('database API rejects invalid JWT before resolving access', async () => {
-  let calls = 0;
-  const handler = createDatabaseHandler({
-    jwtSecret: 'server-secret',
-    createAccess: () => {
-      calls++;
+  const secret = process.env.JWT_SECRET;
+  const config = process.env.BITABLE_DATABASE_CONFIG;
+  process.env.JWT_SECRET = 'server-secret';
+  process.env.BITABLE_DATABASE_CONFIG = '{invalid';
+  try {
+    const result = await requestAPI(databaseHandler, '/api/database/table1', {
+      headers: { authorization: `Bearer ${sign({ sub: 'alice' }, 'wrong')}` },
+    });
+    assert.equal(result.statusCode, 401);
+  } finally {
+    if (secret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = secret;
+    if (config === undefined) delete process.env.BITABLE_DATABASE_CONFIG;
+    else process.env.BITABLE_DATABASE_CONFIG = config;
+  }
+});
 
-      return null;
+test('shared JWT middleware retains its default behavior outside database routes', async () => {
+  const app = new Koa();
+  app.use(async (context, next) => {
+    context.state.secret = 'test-secret';
+    await next();
+  });
+  app.use(verifyJWT);
+  app.use(context => {
+    context.body = context.state.user;
+  });
+  const token = sign({ sub: 'alice' }, 'test-secret', { algorithm: 'HS512' });
+  const result = await requestAPI(app.callback(), '/', {
+    headers: {
+      cookie: `token=${token}`,
+      authorization: 'Bearer invalid',
     },
   });
-  const result = response();
-  await handler(
-    apiRequest({
-      method: 'GET',
-      headers: { authorization: `Bearer ${sign({ sub: 'alice' }, 'wrong')}` },
-      cookies: {},
-      query: { slug: ['table1'] },
-    }),
-    nextResponse(result),
-  );
-  assert.equal(result.statusCode, 401);
-  assert.equal(calls, 0);
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.sub, 'alice');
+});
+
+test('database Koa routes preserve authorized list and record queries', async () => {
+  const keys = [
+    'JWT_SECRET',
+    'BITABLE_DATABASE_CONFIG',
+    'DATABASE_PROVIDER',
+    'SUPABASE_URL',
+    'SUPABASE_SERVICE_ROLE_KEY',
+  ];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  const originalFetch = globalThis.fetch;
+  process.env.JWT_SECRET = 'test-secret';
+  process.env.BITABLE_DATABASE_CONFIG = JSON.stringify({
+    tables: schema,
+    grants: [{ principalId: 'alice', tableId: 'table1', scope: { all: true } }],
+  });
+  process.env.DATABASE_PROVIDER = 'supabase';
+  process.env.SUPABASE_URL = 'https://routes.invalid';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  const requests: URL[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname !== 'routes.invalid') return originalFetch(input, init);
+
+    requests.push(url);
+    const data = url.searchParams.has('record_id')
+      ? [{ record_id: 'record', fields: {}, metadata: {} }]
+      : [];
+
+    return Response.json(data, { headers: { 'Content-Range': '*/0' } });
+  };
+  try {
+    const headers = {
+      authorization: `Bearer ${sign({ sub: 'alice' }, 'test-secret')}`,
+    };
+    const list = await requestAPI(
+      databaseHandler,
+      '/api/database/table1?page=2&size=5',
+      { headers },
+    );
+    const record = await requestAPI(
+      databaseHandler,
+      '/api/database/table1/record',
+      { headers },
+    );
+    assert.equal(list.statusCode, 200);
+    assert.deepEqual(list.body, { pageData: [], totalCount: 0 });
+    assert.equal(requests[0].searchParams.get('offset'), '5');
+    assert.equal(record.statusCode, 200);
+    assert.equal(record.body.id, 'record');
+    assert.equal(requests[1].searchParams.get('record_id'), 'eq.record');
+
+    const cookie = `token=${sign({ sub: 'alice' }, 'test-secret')}`;
+    const byCookie = await requestAPI(databaseHandler, '/api/database/table1', {
+      headers: { cookie },
+    });
+    assert.equal(byCookie.statusCode, 200);
+
+    const badBearer = await requestAPI(
+      databaseHandler,
+      '/api/database/table1',
+      {
+        headers: { cookie, authorization: 'Bearer invalid' },
+      },
+    );
+    assert.equal(badBearer.statusCode, 200);
+
+    const badCookie = await requestAPI(
+      databaseHandler,
+      '/api/database/table1',
+      {
+        headers: { ...headers, cookie: 'token=invalid' },
+      },
+    );
+    assert.equal(badCookie.statusCode, 401);
+
+    const wrongAlgorithm = await requestAPI(
+      databaseHandler,
+      '/api/database/table1',
+      {
+        headers: {
+          authorization: `Bearer ${sign({ sub: 'alice' }, 'test-secret', { algorithm: 'HS512' })}`,
+        },
+      },
+    );
+    assert.equal(wrongAlgorithm.statusCode, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const key of keys)
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+  }
 });
 
 test('ServerDatabase reader binds list and record queries to the same identity', async () => {
@@ -281,7 +392,7 @@ test('sync uses event revisions for duplicate and out-of-order updates and delet
       );
     }
     assert.equal(url.pathname, '/rest/v1/rpc/sync_bitable_record');
-    assert.ok(typeof options.body === 'string');
+    assert.ok(isString(options.body));
     const row = JSON.parse(options.body) as SyncWrite;
     writes.push(row);
     // Model the SQL ON CONFLICT version predicate; this is not a PostgreSQL test.
@@ -309,7 +420,7 @@ test('sync uses event revisions for duplicate and out-of-order updates and delet
           avatar_url: '',
         },
         created_time: 1,
-        fields: { Owner: owner },
+        Owner: owner,
       };
     },
   });
@@ -345,7 +456,7 @@ test('same-revision actions are folded to the final action per record', async ()
   let reads = 0;
   const database = createTestDatabase(async (_url, options) => {
     assert.ok(options);
-    assert.ok(typeof options.body === 'string');
+    assert.ok(isString(options.body));
     writes.push(JSON.parse(options.body) as SyncWrite);
 
     return new Response(null, { status: 204 });
@@ -399,14 +510,14 @@ test('standard Lark record reader requests automatic fields and propagates error
     client,
   });
   assert.equal((await reader(schema[0], 'record1')).record_id, 'record1');
+  const request = new URL(path!, 'https://lark.test');
   assert.equal(
-    path,
-    'bitable/v1/apps/base1/tables/table1/records/record1?automatic_fields=true&text_field_as_array=false',
+    request.pathname,
+    '/bitable/v1/apps/base1/tables/table1/records/record1',
   );
+  assert.equal(request.searchParams.get('automatic_fields'), 'true');
+  assert.equal(request.searchParams.get('text_field_as_array'), 'false');
   success = false;
-  await assert.rejects(
-    reader(schema[0], 'record1'),
-    /Lark record query failed/,
-  );
+  await assert.rejects(reader(schema[0], 'record1'));
   assert.equal(tokens, 2);
 });

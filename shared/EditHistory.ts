@@ -1,13 +1,13 @@
-export interface EditHistoryField {
+export interface EditHistoryField<FieldValue = unknown> {
   field_id: string;
   field_name?: string;
-  field_value?: unknown;
+  field_value?: FieldValue;
 }
 
 export type EditHistoryAction =
   'record_added' | 'record_edited' | 'record_deleted';
 
-export interface EditHistory {
+export interface EditHistory<FieldValue = unknown> {
   id: string;
   eventId: string;
   eventIndex: number;
@@ -19,12 +19,15 @@ export interface EditHistory {
   recordId: string;
   revision: number | null;
   operator: Record<string, string> | null;
-  beforeFields: EditHistoryField[];
-  afterFields: EditHistoryField[];
+  beforeFields: EditHistoryField<FieldValue>[];
+  afterFields: EditHistoryField<FieldValue>[];
   createdAt: number;
 }
 
-export type NewEditHistory = Omit<EditHistory, 'id'>;
+export type NewEditHistory<FieldValue = unknown> = Omit<
+  EditHistory<FieldValue>,
+  'id'
+>;
 
 export interface EditHistoryFilter {
   tableId: string;
@@ -33,9 +36,4 @@ export interface EditHistoryFilter {
   createdAfter?: number;
   pageIndex?: number;
   pageSize?: number;
-}
-
-export interface EditHistoryPage {
-  pageData: EditHistory[];
-  totalCount: number;
 }

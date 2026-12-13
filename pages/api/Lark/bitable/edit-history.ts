@@ -1,27 +1,20 @@
-import { type JwtPayload, verify } from 'jsonwebtoken';
-import type { NextApiHandler, NextApiRequest } from 'next';
+import type { Context, Middleware } from 'koa';
+import { isPlainObject, isString } from 'lodash';
+import { createKoaRouter, withKoaRouter } from 'next-ssr-middleware';
 
+import { verifyJWT } from '../../../../lib/API';
 import { BitableHistory } from '../../../../lib/BitableHistory';
 import {
   createConfiguredDatabaseAccess,
-  type DatabaseAccess,
   DatabaseError,
   queryBitableRecord,
 } from '../../../../lib/BitableQuery';
 import type { EditHistoryFilter } from '../../../../shared/EditHistory';
-
-function tokenOf(request: NextApiRequest): string | undefined {
-  const { authorization } = request.headers;
-
-  if (authorization !== undefined)
-    return /^Bearer ([^\s]+)$/i.exec(authorization)?.[1];
-
-  return request.cookies.token;
-}
+import { isNonEmptyString } from '../../../../shared/utility';
 
 function positiveInteger(value: unknown, fallback: number, maximum: number) {
   if (value === undefined) return fallback;
-  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value))
+  if (!isString(value) || !/^[1-9]\d*$/.test(value))
     throw new TypeError('Invalid pagination');
 
   const result = Number(value);
@@ -31,15 +24,15 @@ function positiveInteger(value: unknown, fallback: number, maximum: number) {
   return result;
 }
 
-function parseFilter(query: NextApiRequest['query']): EditHistoryFilter {
-  const { tableId, recordId, action, createdAfter } = query;
-
-  if (
-    typeof tableId !== 'string' ||
-    !tableId.trim() ||
-    typeof recordId !== 'string' ||
-    !recordId.trim()
-  )
+function parseFilter({
+  tableId,
+  recordId,
+  action,
+  createdAfter,
+  pageIndex,
+  pageSize,
+}: Context['query']): EditHistoryFilter {
+  if (!isNonEmptyString(tableId) || !isNonEmptyString(recordId))
     throw new TypeError('tableId and recordId are required');
 
   if (
@@ -52,7 +45,7 @@ function parseFilter(query: NextApiRequest['query']): EditHistoryFilter {
 
   let after: number | undefined;
   if (createdAfter !== undefined) {
-    if (typeof createdAfter !== 'string' || !/^\d+$/.test(createdAfter))
+    if (!isString(createdAfter) || !/^\d+$/.test(createdAfter))
       throw new TypeError('Invalid createdAfter');
 
     after = Number(createdAfter);
@@ -65,95 +58,95 @@ function parseFilter(query: NextApiRequest['query']): EditHistoryFilter {
     recordId,
     ...(action && { action }),
     ...(after !== undefined && { createdAfter: after }),
-    pageIndex: positiveInteger(query.pageIndex, 1, 1000000),
-    pageSize: positiveInteger(query.pageSize, 20, 100),
+    pageIndex: positiveInteger(pageIndex, 1, 1000000),
+    pageSize: positiveInteger(pageSize, 20, 100),
   };
 }
 
-/**
- * The resolver receives verified claims and supplies a trusted principal,
- * schema and authorizer. The default uses the configured database policy.
- * Access to a record also grants its history, including previous field values.
- * Default configuration requires JWT_SECRET, a database provider and
- * BITABLE_DATABASE_CONFIG with explicit table grants.
- * Record authorization relies on the synchronized database: applications must
- * maintain sufficiently fresh records and authorization data for their policy.
- */
-export function createEditHistoryHandler(
-  resolveAccess: (
-    identity: JwtPayload,
-  ) =>
-    | DatabaseAccess
-    | null
-    | Promise<DatabaseAccess | null> = createConfiguredDatabaseAccess,
-): NextApiHandler {
-  return async (request, response) => {
-    response.setHeader('Cache-Control', 'no-store');
+const router = createKoaRouter(import.meta.url);
 
-    if (request.method !== 'GET') {
-      response.setHeader('Allow', 'GET');
+const configureAuthentication: Middleware = async (context, next) => {
+  context.set('Cache-Control', 'no-store');
 
-      return response.status(405).json({ message: 'Method not allowed' });
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    context.status = 503;
+    context.body = { message: 'Authentication unavailable' };
+
+    return;
+  }
+
+  context.state.secret = secret;
+  await next();
+};
+
+const handleRequest: Middleware = async context => {
+  const identity: unknown = context.state.user;
+  if (!isPlainObject(identity)) {
+    context.status = 401;
+    context.body = { message: 'Invalid authentication' };
+
+    return;
+  }
+
+  let filter: EditHistoryFilter;
+  try {
+    filter = parseFilter(context.query);
+  } catch {
+    context.status = 400;
+    context.body = { message: 'Invalid history query' };
+
+    return;
+  }
+
+  try {
+    const access = createConfiguredDatabaseAccess(identity);
+    if (!access) {
+      context.status = 403;
+      context.body = { message: 'Access denied' };
+
+      return;
     }
 
-    const secret = process.env.JWT_SECRET;
-    if (!secret)
-      return response
-        .status(503)
-        .json({ message: 'Authentication unavailable' });
+    const { tableId, recordId } = filter,
+      matches = access.schema.filter(table => table.id === tableId);
+    if (matches.length !== 1 || !matches[0].fileToken) {
+      context.status = 404;
+      context.body = { message: 'Record not found' };
 
-    const token = tokenOf(request);
-    if (!token)
-      return response.status(401).json({ message: 'Authentication required' });
-
-    let identity: string | JwtPayload;
-    try {
-      identity = verify(token, secret, { algorithms: ['HS256'] });
-    } catch {
-      return response.status(401).json({ message: 'Invalid authentication' });
-    }
-    if (typeof identity !== 'object' || identity === null)
-      return response.status(401).json({ message: 'Invalid authentication' });
-
-    let filter: EditHistoryFilter;
-    try {
-      filter = parseFilter(request.query);
-    } catch {
-      return response.status(400).json({ message: 'Invalid history query' });
+      return;
     }
 
-    try {
-      const access = await resolveAccess(identity);
-      if (!access)
-        return response.status(403).json({ message: 'Access denied' });
+    if (!(await queryBitableRecord(tableId, recordId, access))) {
+      context.status = 404;
+      context.body = { message: 'Record not found' };
 
-      const { tableId, recordId } = filter,
-        matches = access.schema.filter(table => table.id === tableId);
-      if (matches.length !== 1 || !matches[0].fileToken)
-        return response.status(404).json({ message: 'Record not found' });
-
-      if (!(await queryBitableRecord(tableId, recordId, access)))
-        return response.status(404).json({ message: 'Record not found' });
-
-      const history = new BitableHistory(access.database);
-
-      return response
-        .status(200)
-        .json(
-          await history.query({ ...filter, fileToken: matches[0].fileToken }),
-        );
-    } catch (error) {
-      if (
-        error instanceof DatabaseError &&
-        (error.status === 403 || error.status === 404)
-      )
-        return response.status(404).json({ message: 'Record not found' });
-
-      console.error('Edit history request failed', error);
-
-      return response.status(500).json({ message: 'History request failed' });
+      return;
     }
-  };
-}
 
-export default createEditHistoryHandler();
+    const history = new BitableHistory(access.database);
+    context.status = 200;
+    context.body = await history.query({
+      ...filter,
+      fileToken: matches[0].fileToken,
+    });
+  } catch (error) {
+    if (
+      error instanceof DatabaseError &&
+      (error.status === 403 || error.status === 404)
+    ) {
+      context.status = 404;
+      context.body = { message: 'Record not found' };
+
+      return;
+    }
+
+    console.error('Edit history request failed', error);
+    context.status = 500;
+    context.body = { message: 'History request failed' };
+  }
+};
+
+router.get('/', configureAuthentication, verifyJWT, handleRequest);
+
+export default withKoaRouter(router);

@@ -1,11 +1,9 @@
 import type { TableRecord, TableRecordFields } from 'mobx-lark';
 import type { DataObject } from 'mobx-restful';
 
-export interface DatabaseFilter {
-  all?: DataObject;
-  any?: DataObject;
-  equal?: DataObject;
-}
+export type DatabaseFilter = Partial<
+  Record<'all' | 'any' | 'equal', DataObject>
+>;
 
 export interface DatabaseQuery {
   filter?: DatabaseFilter;

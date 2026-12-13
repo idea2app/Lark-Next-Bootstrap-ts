@@ -1,9 +1,12 @@
+import type { LarkApp, TableCellValue } from 'mobx-lark';
+
 import type {
   BitableSchema,
   BitableTableDefinition,
 } from '../shared/BitableSchema';
 import type { DatabaseRecord } from '../shared/Database';
 import { checkedDatabaseResult, type DatabaseClient } from './DatabaseClient';
+import { LarkRecordModel } from './Lark';
 
 export interface BitableChange {
   fileToken: string;
@@ -14,7 +17,10 @@ export interface BitableChange {
   deleted: boolean;
 }
 
-export type BitableSourceRecord = Omit<DatabaseRecord, 'id'> & { id?: string };
+export type BitableSourceRecord = Omit<DatabaseRecord, 'fields' | 'id'> & {
+  id?: string;
+  [field: string]: TableCellValue | undefined;
+};
 
 export interface BitableRecordChangedEvent {
   event: {
@@ -37,24 +43,21 @@ export interface BitableSynchronizerOptions {
   ) => Promise<BitableSourceRecord>;
 }
 
-export function createLarkRecordReader(
-  lark: Pick<LarkApp, 'getAccessToken' | 'client'>,
-): BitableSynchronizerOptions['readRecord'] {
-  return async (table, recordId) => {
+export const createLarkRecordReader =
+  (
+    lark: Pick<LarkApp, 'getAccessToken' | 'client'>,
+  ): BitableSynchronizerOptions['readRecord'] =>
+  async (table, recordId) => {
     await lark.getAccessToken();
-    const path = `bitable/v1/apps/${encodeURIComponent(table.fileToken)}/tables/${encodeURIComponent(table.id)}/records/${encodeURIComponent(recordId)}?automatic_fields=true&text_field_as_array=false`;
-    const { body } =
-      await lark.client.get<TableRecordData<TableRecordFields>>(path);
-    if (!body || body.code !== 0 || !body.data?.record)
-      throw new Error('Lark record query failed');
 
-    return body.data.record;
+    const model = new LarkRecordModel(table.fileToken, table.id);
+    model.client = lark.client;
+
+    return model.getOne(recordId) as Promise<BitableSourceRecord>;
   };
-}
 
-function validVersion(value: number) {
-  return Number.isSafeInteger(value) && value > 0;
-}
+const validVersion = (value: number) =>
+  Number.isSafeInteger(value) && value > 0;
 
 export class BitableSynchronizer {
   constructor(private readonly options: BitableSynchronizerOptions) {}
@@ -76,9 +79,11 @@ export class BitableSynchronizer {
       !validVersion(change.version)
     )
       throw new TypeError('Invalid or unconfigured Bitable change');
+
     const [table] = matches;
     let fields: DatabaseRecord['fields'] = {};
     let metadata: Partial<DatabaseRecord> = {};
+
     if (!change.deleted) {
       const { data } = checkedDatabaseResult(
         await database
@@ -93,22 +98,24 @@ export class BitableSynchronizer {
         throw new Error('Invalid Bitable synchronization state');
       if (data.length) {
         const previous = Number(data[0].version);
+
         if (!validVersion(previous))
           throw new Error('Invalid Bitable synchronization state');
+
         if (previous >= change.version) return;
       }
       const record = await readRecord(table, change.recordId);
       if (
         !record ||
         record.record_id !== change.recordId ||
-        (record.id !== undefined && record.id !== change.recordId) ||
-        !record.fields
+        (record.id !== undefined && record.id !== change.recordId)
       )
         throw new Error('Invalid Bitable snapshot');
+
       fields = Object.fromEntries(
         Object.entries(table.fields).map(([key, name]) => [
           key,
-          record.fields[name] ?? null,
+          record[name] ?? null,
         ]),
       );
       const { created_by, created_time, last_modified_by, last_modified_time } =
@@ -130,28 +137,29 @@ export class BitableSynchronizer {
             : String(value),
       ]),
     );
-    checkedDatabaseResult(
-      await database.rpc('sync_bitable_record', {
-        p_file_token: change.fileToken,
-        p_table_id: change.tableId,
-        p_record_id: change.recordId,
-        p_version: change.version,
-        p_deleted: change.deleted,
-        p_fields: fields,
-        p_search: search,
-        p_metadata: metadata,
-      }),
-    );
+    const result = await database.rpc('sync_bitable_record', {
+      p_file_token: change.fileToken,
+      p_table_id: change.tableId,
+      p_record_id: change.recordId,
+      p_version: change.version,
+      p_deleted: change.deleted,
+      p_fields: fields,
+      p_search: search,
+      p_metadata: metadata,
+    });
+    checkedDatabaseResult(result);
   }
 
-  /** Verify event authenticity, tenant and app before calling this method. */
+  /** Verify the event token and file/table allowlist before calling this method. */
   async syncEvent({ event }: BitableRecordChangedEvent) {
     if (!Array.isArray(event?.action_list))
       throw new TypeError('Invalid Bitable event');
+
     const actions = new Map<
       string,
       BitableRecordChangedEvent['event']['action_list'][number]
     >();
+
     for (const action of event.action_list) {
       if (
         !['record_added', 'record_edited', 'record_deleted'].includes(
@@ -160,9 +168,10 @@ export class BitableSynchronizer {
         !action.record_id
       )
         throw new TypeError('Invalid Bitable action');
+
       actions.set(action.record_id, action);
     }
-    for (const action of actions.values()) {
+    for (const action of actions.values())
       await this.sync({
         fileToken: event.file_token,
         tableId: event.table_id,
@@ -170,7 +179,5 @@ export class BitableSynchronizer {
         version: event.revision,
         deleted: action.action === 'record_deleted',
       });
-    }
   }
 }
-import type { LarkApp, TableRecordData, TableRecordFields } from 'mobx-lark';

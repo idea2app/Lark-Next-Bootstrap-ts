@@ -55,7 +55,7 @@
 
 业务模型继承 `DatabaseTable<记录类型>()`，设置多维表格的 `client`，并在构造函数中传入 Base ID 和表 ID。`getOne`、`getList` 从数据库代理读取；继承的 `updateOne`、`deleteOne` 仍写入飞书。字段过滤和排序必须使用所配置的逻辑字段名；复杂过滤可重写 `databaseFilter`。
 
-数据库代理为 `GET /api/database/:tableId` 和 `GET /api/database/:tableId/:recordId`，接受已签名的 `token` cookie 或 Bearer JWT。列表的 `filter`、`sort` 是 JSON，分页参数为 `page`、`size`；支持 `all`、`any` 和 `equal` 过滤。查询返回已配置字段和飞书创建、修改人及时间元信息；授权时也应评估这些元信息的敏感性。默认按记录 ID 稳定排序，单页最多 100 条。
+数据库代理为 `GET /api/database/:tableId` 和 `GET /api/database/:tableId/:recordId`，接受已签名的 `token` cookie 或 Bearer JWT；同时提供时优先使用 cookie，cookie 无效时不会回退到 Bearer。列表的 `filter`、`sort` 是 JSON，分页参数为 `page`、`size`；支持 `all`、`any` 和 `equal` 过滤。查询返回已配置字段和飞书创建、修改人及时间元信息；授权时也应评估这些元信息的敏感性。默认按记录 ID 稳定排序，单页最多 100 条。
 
 SSR/ISR 不应通过公开 HTTP 接口回连本站。服务端按请求验证身份后用 `createConfiguredDatabaseAccess` 构造授权，再用 `createServerDatabaseReader(access)` 和 `ServerDatabase<记录类型>()(业务模型, reader)` 包装模型；不要跨请求复用绑定身份的 reader 或模型类。SSR 的个性化响应应设置 `Cache-Control: private, no-store`。ISR 只能查询明确公开的数据：为公开数据显式配置专用只读授权，不得把用户身份或私有数据放入静态缓存。以下是服务端查询的基本形式：
 
@@ -109,13 +109,15 @@ export const getStaticProps: GetStaticProps = async () => {
 
 ### 事件与编辑历史
 
-默认的 `POST /api/Lark/event` 在未配置时关闭，只支持飞书 Encrypt Key 加密模式。仅在服务端配置 `LARK_EVENT_CONFIG`（JSON，含 `appId` 和 `tenantKey`）、`LARK_EVENT_ENCRYPT_KEY`、`LARK_EVENT_VERIFICATION_TOKEN`，以及前述数据库、多维表格和飞书应用凭据。入口验证原始请求签名、Token、应用、租户与 `BITABLE_DATABASE_CONFIG.tables` 中的 Base/表白名单，再调用同步和历史处理器。
+默认的 `POST /api/Lark/event` 在未配置时关闭，使用飞书事件请求中的 Verification Token 校验身份，不处理 Encrypt Key 加密或请求签名。仅在服务端配置 `LARK_EVENT_VERIFICATION_TOKEN`、前述数据库和多维表格配置，以及飞书应用凭据。入口验证 Token、处理和去重所需的基础信息与 `BITABLE_DATABASE_CONFIG.tables` 中的 Base/表白名单，再调用同步和历史处理器。Token 泄露时应立即在飞书后台撤销并轮换。
 
-在飞书后台启用事件订阅，将请求地址设为 `https://你的域名/api/Lark/event`，配置相同的 Encrypt Key 和 Verification Token，添加 `drive.file.bitable_record_changed_v1` 事件，并按官方文档开通应用和用户身份所需权限、把应用加入 Base。对每个白名单 Base，使用已认证的飞书客户端调用 `POST drive/v1/files/{fileToken}/subscribe?file_type=bitable` 并检查结果；入口不会自动订阅。配置后用实际记录变更验证投递。
+在飞书后台启用事件订阅，将请求地址设为 `https://你的域名/api/Lark/event`，配置相同的 Verification Token，添加 `drive.file.bitable_record_changed_v1` 事件，并按官方文档开通应用和用户身份所需权限、把应用加入 Base。收到通过 Token 校验的 URL challenge 或事件后，入口会使用已认证的飞书客户端检查并自动订阅所有白名单 Base（`file_type=bitable`）；订阅失败会返回可重试错误。配置后用实际记录变更验证投递。
+
+`LarkEventEmitter` 支持通过 `on` 注册事件和文件匹配条件，自动检查文件订阅，并在 `emit` 时验证 Token、按条件分发处理器；订阅失败可重试。
 
 查询 `GET /api/Lark/bitable/edit-history` 前必须有对应记录的读取权限。读取权限也会暴露该记录的历史字段值，设计授权时必须考虑历史敏感信息。权限判断若依赖同步副本，失权后的同步延迟期间可能仍可读取；有实时撤权要求时必须另行查询权威权限数据。
 
-若业务项目自行实现事件入口，也可按以下方式组合；`verifiedEvent` 必须由可信入口验证签名、Token、应用、租户和 Base 后传入：
+若业务项目自行实现事件入口，也可按以下方式组合；`verifiedEvent` 必须由可信入口验证 Verification Token 和 Base/表白名单后传入。若业务授权策略要求限制应用或租户，还应在入口验证对应身份：
 
 ```ts
 import { getBitableFieldNames } from '../lib/BitableFieldNames';

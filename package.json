@@ -95,7 +95,7 @@
     "build": "cross-env CI=true  next build --webpack",
     "start": "next start",
     "test": "lint-staged  &&  tsc --noEmit  &&  pnpm test:unit",
-    "test:unit": "cross-env SWCRC=1 SWC_CONFIG_FILE=tests/swc.json NEXT_PUBLIC_LARK_WIKI_URL=https://example.test/wiki/example node --require @swc-node/register --test tests/*.test.ts",
+    "test:unit": "cross-env SWCRC=1 SWC_CONFIG_FILE=tests/swc.json JWT_SECRET=test-secret NEXT_PUBLIC_LARK_WIKI_URL=https://example.test/wiki/example  node --require @swc-node/register --test tests/*.test.ts",
     "pack-image": "docker build -t idea2app/lark-next-bootstrap-ts:latest .",
     "container": "docker rm -f lark-next-bootstrap-ts  &&  docker run --name lark-next-bootstrap-ts -p 3000:3000 -d idea2app/lark-next-bootstrap-ts:latest"
   }
