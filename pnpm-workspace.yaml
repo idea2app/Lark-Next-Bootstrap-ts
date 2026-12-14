@@ -7,7 +7,9 @@ patchedDependencies:
   'next@16.5.1': 'patches/next@16.5.1.patch'
 allowBuilds:
   '@sentry/cli': true
+  '@swc/core': true
   core-js: true
+  core-js-pure: true
   less: true
   sharp: true
   unrs-resolver: true

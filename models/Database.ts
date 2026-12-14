@@ -1,0 +1,75 @@
+import { HTTPClient } from 'koajax';
+import { BiDataTable, TableRecord } from 'mobx-lark';
+import { DataObject, Filter, toggle } from 'mobx-restful';
+import { buildURLData } from 'web-utility';
+
+import type {
+  DatabaseFilter,
+  DatabaseQuery,
+  DatabaseRecord,
+} from '../shared/Database';
+import type { Page } from '../shared/utility';
+import { API_Host } from './configuration';
+
+export const databaseClient = new HTTPClient({
+  baseURI: `${API_Host}/api/database/`,
+  responseType: 'json',
+});
+
+export function DatabaseTable<D extends DataObject>() {
+  abstract class DatabaseTableModel extends BiDataTable<D>() {
+    protected databaseFilter(filter: Filter<D>): DatabaseFilter {
+      return { all: filter };
+    }
+
+    protected async queryDatabase(query: DatabaseQuery) {
+      const params = buildURLData({
+        ...query,
+        filter: query.filter && JSON.stringify(query.filter),
+        sort: query.sort && JSON.stringify(query.sort),
+      });
+      const { body } = await databaseClient.get<Page<DatabaseRecord>>(
+        `${this.tableId}?${params}`,
+      );
+
+      return body!;
+    }
+
+    protected async queryRecord(id: string) {
+      const { body } = await databaseClient.get<DatabaseRecord>(
+        `${this.tableId}/${id}`,
+      );
+
+      return body!;
+    }
+
+    @toggle('downloading')
+    override async getOne(id: string) {
+      const record = await this.queryRecord(id);
+
+      return (this.currentOne = this.normalize(record as TableRecord<D>));
+    }
+
+    override loadPage = async (
+      page: number,
+      size: number,
+      filter: Filter<D>,
+    ): Promise<Page<D>> => {
+      const { pageData, totalCount } = await this.queryDatabase({
+        filter: this.databaseFilter(filter),
+        sort: this.sort,
+        page,
+        size,
+      });
+
+      return {
+        pageData: pageData.map(record =>
+          this.normalize(record as TableRecord<D>),
+        ),
+        totalCount,
+      };
+    };
+  }
+
+  return DatabaseTableModel;
+}

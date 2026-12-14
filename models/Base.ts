@@ -1,6 +1,7 @@
 import 'core-js/full/array/from-async';
 
 import { HTTPClient } from 'koajax';
+import { isString } from 'lodash';
 import { githubClient, RepositoryModel } from 'mobx-github';
 import { TableCellAttachment, TableCellMedia, TableCellValue } from 'mobx-lark';
 import { DataObject } from 'mobx-restful';
@@ -68,9 +69,7 @@ export const wrapURL = (link?: TableCellValue) =>
 
 export const wrapFile = (URIs?: TableCellValue) =>
   (Array.isArray(URIs) ? URIs : [URIs])
-    .map(
-      URI => typeof URI === 'string' && { file_token: URI.split('/').at(-2) },
-    )
+    .map(URI => isString(URI) && { file_token: URI.split('/').at(-2) })
     .filter(Boolean) as TableCellValue;
 
 export const wrapRelation = (ID?: TableCellValue) =>
