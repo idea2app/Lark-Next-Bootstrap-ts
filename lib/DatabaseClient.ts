@@ -8,12 +8,15 @@ const { isObject } = lodash;
 
 interface DatabaseResult {
   data: unknown;
-  error: { message: string } | null;
   count: number | null;
   status: number;
 }
 
-interface DatabaseQuery extends PromiseLike<DatabaseResult> {
+interface DatabaseRequest extends PromiseLike<DatabaseResult> {
+  throwOnError(): DatabaseRequest;
+}
+
+interface DatabaseQuery extends DatabaseRequest {
   eq(column: string, value: string | number | boolean): DatabaseQuery;
   gt(column: string, value: number): DatabaseQuery;
   ilike(column: string, value: string): DatabaseQuery;
@@ -29,9 +32,9 @@ export interface DatabaseClient {
     upsert(
       values: object[],
       options: { onConflict: string; ignoreDuplicates: boolean },
-    ): PromiseLike<DatabaseResult>;
+    ): DatabaseRequest;
   };
-  rpc(name: string, args: object): PromiseLike<DatabaseResult>;
+  rpc(name: string, args: object): DatabaseRequest;
 }
 
 const isDatabaseClient = (client: unknown): client is DatabaseClient =>
@@ -47,13 +50,6 @@ export function compatibleDatabase(client: unknown): DatabaseClient {
 
   // CloudBase's published rdb type describes MySQL rather than its PostgreSQL client.
   return client;
-}
-
-export function checkedDatabaseResult(result: DatabaseResult): DatabaseResult {
-  if (result.error)
-    throw new Error(`PostgreSQL request failed (${result.status})`);
-
-  return result;
 }
 
 let cached: { key: string; client: DatabaseClient } | undefined;

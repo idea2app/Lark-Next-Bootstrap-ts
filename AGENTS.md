@@ -120,7 +120,6 @@ export const getStaticProps: GetStaticProps = async () => {
 若业务项目自行实现事件入口，也可按以下方式组合；`verifiedEvent` 必须由可信入口验证 Verification Token 和 Base/表白名单后传入。若业务授权策略要求限制应用或租户，还应在入口验证对应身份：
 
 ```ts
-import { getBitableFieldNames } from '../lib/BitableFieldNames';
 import {
   BitableHistory,
   handleBitableRecordChanged,
@@ -130,7 +129,7 @@ import {
   BitableSynchronizer,
   createLarkRecordReader,
 } from '../lib/BitableSync';
-import { lark } from '../lib/Lark';
+import { getBitableFieldNames, lark } from '../lib/Lark';
 
 const access = createConfiguredDatabaseAccess({ sub: 'internal-sync' });
 if (!access) throw new Error('Database synchronization is not configured');

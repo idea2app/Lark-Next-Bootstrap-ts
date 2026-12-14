@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 import { type Context, HTTPClient } from 'koajax';
 
-import { getBitableFieldNames } from '../lib/BitableFieldNames';
+import { getBitableFieldNames } from '../lib/Lark';
 
 test('field name lookup follows all Lark pagination tokens', async () => {
   const client = new HTTPClient();
@@ -23,7 +23,10 @@ test('field name lookup follows all Lark pagination tokens', async () => {
             has_more: false,
           }
         : {
-            items: [{ field_id: 'field-1', field_name: 'First' }],
+            items: [
+              { field_id: 'field-1', field_name: 'First' },
+              { field_id: 'field-1', field_name: 'Duplicate' },
+            ],
             has_more: true,
             page_token: 'next',
           },

@@ -19,8 +19,6 @@ const isDatabaseModule = (
   value: unknown,
 ): value is typeof import('../lib/DatabaseClient') =>
   isObject(value) &&
-  'checkedDatabaseResult' in value &&
-  typeof value.checkedDatabaseResult === 'function' &&
   'createDatabaseClient' in value &&
   typeof value.createDatabaseClient === 'function' &&
   'compatibleDatabase' in value &&
@@ -31,7 +29,7 @@ const databaseModule = 'default' in namespace ? namespace.default : namespace;
 if (!isDatabaseModule(databaseModule))
   throw new TypeError('Invalid database module');
 
-const { checkedDatabaseResult, createDatabaseClient } = databaseModule;
+const { createDatabaseClient } = databaseModule;
 
 const requests: { url: URL; init: RequestInit }[] = [];
 let fail = false;
@@ -102,17 +100,16 @@ for (const provider of ['supabase', 'cloudbase'] as const) {
     ...config,
     ...(provider === 'cloudbase' && { DATABASE_PROVIDER: 'cloudbase' }),
   });
-  const result = checkedDatabaseResult(
-    await database
-      .from('bitable_records')
-      .select('record_id,fields,metadata', { count: 'exact' })
-      .eq('table_id', 'table')
-      .eq('file_token', 'base')
-      .eq('deleted', false)
-      .or('and(search->>owner.eq."alice",or(search->>owner.ilike."%bob%"))')
-      .order('record_id', { ascending: true })
-      .range(5, 9),
-  );
+  const result = await database
+    .from('bitable_records')
+    .select('record_id,fields,metadata', { count: 'exact' })
+    .eq('table_id', 'table')
+    .eq('file_token', 'base')
+    .eq('deleted', false)
+    .or('and(search->>owner.eq."alice",or(search->>owner.ilike."%bob%"))')
+    .order('record_id', { ascending: true })
+    .range(5, 9)
+    .throwOnError();
   assert.deepEqual(result.data, []);
   assert.equal(result.count, 0);
 
@@ -138,7 +135,7 @@ for (const provider of ['supabase', 'cloudbase'] as const) {
     /count=exact/,
   );
 
-  const history = await database.from('edit_history').upsert(
+  const history = database.from('edit_history').upsert(
     [
       {
         eventId: 'event',
@@ -161,7 +158,7 @@ for (const provider of ['supabase', 'cloudbase'] as const) {
       ignoreDuplicates: true,
     },
   );
-  checkedDatabaseResult(history);
+  await history.throwOnError();
 
   const write = requests.at(-1)!;
   assert.equal(
@@ -172,14 +169,13 @@ for (const provider of ['supabase', 'cloudbase'] as const) {
     new Headers(write.init.headers).get('prefer') || '',
     /resolution=ignore-duplicates/,
   );
-  checkedDatabaseResult(await database.rpc('sync_bitable_record', { p: 1 }));
+  await database.rpc('sync_bitable_record', { p: 1 }).throwOnError();
   assert.match(requests.at(-1)!.url.pathname, /\/rpc\/sync_bitable_record$/);
 
   fail = true;
   await assert.rejects(
-    async () =>
-      checkedDatabaseResult(await database.from('bitable_records').select('*')),
-    /PostgreSQL request failed \(403\)/,
+    async () => database.from('bitable_records').select('*').throwOnError(),
+    /denied/,
   );
   fail = false;
 }
@@ -188,9 +184,7 @@ const defaultCloudbase = createDatabaseClient({
   CLOUDBASE_ENV_ID: config.CLOUDBASE_ENV_ID,
   CLOUDBASE_API_KEY: config.CLOUDBASE_API_KEY,
 });
-checkedDatabaseResult(
-  await defaultCloudbase.from('bitable_records').select('*'),
-);
+await defaultCloudbase.from('bitable_records').select('*').throwOnError();
 assert.equal(
   requests.at(-1)!.url.hostname,
   'cloudbase-test.api.tcloudbasegateway.com',

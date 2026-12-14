@@ -8,6 +8,10 @@ import {
   BitableHistory,
   handleBitableRecordChanged,
 } from '../lib/BitableHistory';
+import type {
+  BitableRecordChangedAction,
+  VerifiedBitableRecordChangedEvent,
+} from '../lib/BitableSync';
 import editHistoryHandler from '../pages/api/Lark/bitable/edit-history';
 import type { EditHistoryAction, NewEditHistory } from '../shared/EditHistory';
 import { createTestDatabase } from './database-helper';
@@ -15,14 +19,7 @@ import { apiRequest, nextResponse, response } from './helpers';
 
 const { sign } = jwt;
 
-interface EventAction {
-  action: string;
-  record_id: string;
-  before_value?: { field_id: string; field_value: string }[];
-  after_value?: { field_id: string; field_value: string }[];
-}
-
-function event() {
+function event(): VerifiedBitableRecordChangedEvent {
   return {
     header: {
       event_id: 'event-1',
@@ -35,6 +32,7 @@ function event() {
       file_type: 'bitable',
       file_token: 'base',
       table_id: 'table',
+      revision: 1,
       action_list: [
         {
           action: 'record_edited',
@@ -47,7 +45,7 @@ function event() {
           record_id: 'other',
           before_value: [{ field_id: 'f', field_value: '"deleted"' }],
         },
-      ] as EventAction[],
+      ] as BitableRecordChangedAction[],
     },
   };
 }
@@ -88,9 +86,11 @@ test('verified event batches are idempotent and preserve event indexes', async (
   assert.equal([...rows.values()][0].beforeFields[0].field_value, 'old');
   const invalid = event();
   invalid.header.event_id = 'invalid-event';
-  invalid.event.action_list[1].record_id = '';
-  await assert.rejects(() => handleBitableRecordChanged(invalid, insert));
-  assert.equal(rows.size, 2);
+  invalid.event.action_list![1].record_id = '';
+  await handleBitableRecordChanged(invalid, insert);
+  assert.equal(rows.size, 3);
+  assert.equal(rows.has('app:tenant:invalid-event:0'), true);
+  assert.equal(rows.has('app:tenant:invalid-event:1'), false);
 });
 
 test('history filters and pagination propagate database failures', async () => {
@@ -119,11 +119,12 @@ test('history filters and pagination propagate database failures', async () => {
   assert.equal(url?.searchParams.get('createdAt'), 'gt.123');
   assert.equal(url?.searchParams.get('offset'), '5');
   assert.equal(url?.searchParams.get('limit'), '5');
+
+  await history.query({ ...query, pageIndex: 1, pageSize: 101 });
+  assert.equal(url?.searchParams.get('offset'), '0');
+  assert.equal(url?.searchParams.get('limit'), '101');
   fail = true;
-  await assert.rejects(
-    history.query(query),
-    /PostgreSQL request failed \(403\)/,
-  );
+  await assert.rejects(history.query(query), /denied/);
 });
 
 test('database validates history filters passed through by BitableHistory', async () => {
@@ -143,19 +144,19 @@ test('database validates history filters passed through by BitableHistory', asyn
       recordId: 'record',
       action: 'invalid' as EditHistoryAction,
     }),
-    /PostgreSQL request failed \(400\)/,
+    /invalid action/,
   );
   assert.equal(url?.searchParams.get('action'), 'eq.invalid');
 });
 
 test('Lark JSON values are compared by field ID and only changes are stored', async () => {
   const payload = event();
-  payload.event.action_list[0].before_value = [
+  payload.event.action_list![0].before_value = [
     { field_id: 'same', field_value: '{"a":1,"b":[2,3]}' },
     { field_id: 'modified', field_value: '[{"text":"old"}]' },
     { field_id: 'removed', field_value: 'null' },
   ];
-  payload.event.action_list[0].after_value = [
+  payload.event.action_list![0].after_value = [
     { field_id: 'same', field_value: '{ "b": [2,3], "a": 1 }' },
     { field_id: 'modified', field_value: '[{"text":"new"}]' },
     { field_id: 'added', field_value: 'null' },
@@ -198,10 +199,10 @@ test('Lark JSON values are compared by field ID and only changes are stored', as
 
 test('unchanged actions are skipped without changing later event indexes', async () => {
   const payload = event();
-  payload.event.action_list[0].before_value = [
+  payload.event.action_list![0].before_value = [
     { field_id: 'same', field_value: '{"a":1,"b":2}' },
   ];
-  payload.event.action_list[0].after_value = [
+  payload.event.action_list![0].after_value = [
     { field_id: 'same', field_value: '{"b":2,"a":1}' },
   ];
   let written: NewEditHistory[] = [];
@@ -216,7 +217,7 @@ test('unchanged actions are skipped without changing later event indexes', async
     [1],
   );
 
-  payload.event.action_list.pop();
+  payload.event.action_list!.pop();
   assert.equal(
     await handleBitableRecordChanged(
       payload,
@@ -271,7 +272,7 @@ test('empty record additions and deletions remain in the audit history', async (
 
 test('invalid field JSON and name lookup errors do not write partial batches', async () => {
   const payload = event();
-  payload.event.action_list[1].before_value![0].field_value = '{invalid';
+  payload.event.action_list![1].before_value![0].field_value = '{invalid';
   await assert.rejects(
     () =>
       handleBitableRecordChanged(payload, async () =>
@@ -292,16 +293,27 @@ test('invalid field JSON and name lookup errors do not write partial batches', a
   );
 });
 
-test('event objects reject non-plain operator values', async () => {
+test('duplicate event fields are skipped instead of failing the batch', async () => {
   const payload = event();
-  Object.assign(payload.event, { operator_id: new Date() });
+  payload.event.action_list![0].before_value = [
+    { field_id: 'duplicate', field_value: '"first"' },
+    { field_id: 'duplicate', field_value: '"ignored"' },
+  ];
+  payload.event.action_list![0].after_value = [
+    { field_id: 'duplicate', field_value: '"changed"' },
+    { field_id: 'duplicate', field_value: '"ignored"' },
+  ];
+  let written: NewEditHistory[] = [];
 
-  await assert.rejects(
-    handleBitableRecordChanged(payload, async () =>
-      assert.fail('Unexpected write'),
-    ),
-    /Invalid operator/,
-  );
+  await handleBitableRecordChanged(payload, async entries => {
+    written = entries;
+  });
+  assert.deepEqual(written[0].beforeFields, [
+    { field_id: 'duplicate', field_value: 'first' },
+  ]);
+  assert.deepEqual(written[0].afterFields, [
+    { field_id: 'duplicate', field_value: 'changed' },
+  ]);
 });
 
 test('history rejects missing configuration and invalid authentication', async () => {

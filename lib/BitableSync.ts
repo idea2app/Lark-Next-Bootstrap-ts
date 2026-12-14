@@ -5,8 +5,12 @@ import type {
   BitableTableDefinition,
 } from '../shared/BitableSchema';
 import type { DatabaseRecord } from '../shared/Database';
-import { checkedDatabaseResult, type DatabaseClient } from './DatabaseClient';
-import { LarkRecordModel } from './Lark';
+import type {
+  EditHistoryAction,
+  EditHistoryEventField,
+} from '../shared/EditHistory';
+import type { DatabaseClient } from './DatabaseClient';
+import { type LarkEvent, LarkRecordModel } from './Lark';
 
 export interface BitableChange {
   fileToken: string;
@@ -22,16 +26,35 @@ export type BitableSourceRecord = Omit<DatabaseRecord, 'fields' | 'id'> & {
   [field: string]: TableCellValue | undefined;
 };
 
-export interface BitableRecordChangedEvent {
-  event: {
-    file_token: string;
-    table_id: string;
-    revision: number;
-    action_list: {
-      action: 'record_added' | 'record_edited' | 'record_deleted';
-      record_id: string;
-    }[];
+export interface BitableRecordChangedAction {
+  action: EditHistoryAction;
+  record_id: string;
+  before_value?: EditHistoryEventField[];
+  after_value?: EditHistoryEventField[];
+}
+
+export interface BitableRecordChangedData {
+  file_type?: string;
+  file_token: string;
+  table_id: string;
+  revision: number;
+  action_list?: BitableRecordChangedAction[];
+  operator_id?: Record<string, string>;
+}
+
+export interface BitableRecordChangedEvent extends LarkEvent<BitableRecordChangedData> {
+  event: BitableRecordChangedData;
+}
+
+export interface VerifiedBitableRecordChangedEvent extends BitableRecordChangedEvent {
+  header: NonNullable<LarkEvent['header']> & {
+    event_id: string;
+    event_type: string;
+    app_id: string;
+    tenant_key: string;
+    create_time: string;
   };
+  event: BitableRecordChangedData & { file_type: 'bitable' };
 }
 
 export interface BitableSynchronizerOptions {
@@ -85,15 +108,14 @@ export class BitableSynchronizer {
     let metadata: Partial<DatabaseRecord> = {};
 
     if (!change.deleted) {
-      const { data } = checkedDatabaseResult(
-        await database
-          .from('bitable_records')
-          .select('version')
-          .eq('file_token', change.fileToken)
-          .eq('table_id', change.tableId)
-          .eq('record_id', change.recordId)
-          .limit(1),
-      );
+      const { data } = await database
+        .from('bitable_records')
+        .select('version')
+        .eq('file_token', change.fileToken)
+        .eq('table_id', change.tableId)
+        .eq('record_id', change.recordId)
+        .limit(1)
+        .throwOnError();
       if (!Array.isArray(data) || data.length > 1)
         throw new Error('Invalid Bitable synchronization state');
       if (data.length) {
@@ -137,46 +159,35 @@ export class BitableSynchronizer {
             : String(value),
       ]),
     );
-    const result = await database.rpc('sync_bitable_record', {
-      p_file_token: change.fileToken,
-      p_table_id: change.tableId,
-      p_record_id: change.recordId,
-      p_version: change.version,
-      p_deleted: change.deleted,
-      p_fields: fields,
-      p_search: search,
-      p_metadata: metadata,
-    });
-    checkedDatabaseResult(result);
+    await database
+      .rpc('sync_bitable_record', {
+        p_file_token: change.fileToken,
+        p_table_id: change.tableId,
+        p_record_id: change.recordId,
+        p_version: change.version,
+        p_deleted: change.deleted,
+        p_fields: fields,
+        p_search: search,
+        p_metadata: metadata,
+      })
+      .throwOnError();
   }
 
   /** Verify the event token and file/table allowlist before calling this method. */
-  async syncEvent({ event }: BitableRecordChangedEvent) {
-    if (!Array.isArray(event?.action_list))
-      throw new TypeError('Invalid Bitable event');
+  async syncEvent({
+    event: { action_list = [], file_token, table_id, revision },
+  }: BitableRecordChangedEvent) {
+    const actions = new Map<string, BitableRecordChangedAction>();
 
-    const actions = new Map<
-      string,
-      BitableRecordChangedEvent['event']['action_list'][number]
-    >();
+    for (const action of action_list)
+      if (action.record_id) actions.set(action.record_id, action);
 
-    for (const action of event.action_list) {
-      if (
-        !['record_added', 'record_edited', 'record_deleted'].includes(
-          action.action,
-        ) ||
-        !action.record_id
-      )
-        throw new TypeError('Invalid Bitable action');
-
-      actions.set(action.record_id, action);
-    }
     for (const action of actions.values())
       await this.sync({
-        fileToken: event.file_token,
-        tableId: event.table_id,
+        fileToken: file_token,
+        tableId: table_id,
         recordId: action.record_id,
-        version: event.revision,
+        version: revision,
         deleted: action.action === 'record_deleted',
       });
   }

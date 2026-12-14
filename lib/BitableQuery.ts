@@ -10,11 +10,7 @@ import type {
   DatabaseQuery,
   DatabaseRecord,
 } from '../shared/Database';
-import {
-  checkedDatabaseResult,
-  createDatabaseClient,
-  type DatabaseClient,
-} from './DatabaseClient';
+import { createDatabaseClient, type DatabaseClient } from './DatabaseClient';
 
 export type DatabaseScope =
   | { all: true; equal?: never }
@@ -300,10 +296,10 @@ export async function queryBitableDatabase(
   }
   const offset = (page - 1) * size;
   const end = offset + size - 1,
-    result = await request
+    { data, count } = await request
       .order('record_id', { ascending: true })
-      .range(offset, end);
-  const { data, count } = checkedDatabaseResult(result);
+      .range(offset, end)
+      .throwOnError();
   if (!Array.isArray(data) || count === null || !Number.isSafeInteger(count))
     throw new Error('Invalid database query result');
 
@@ -332,7 +328,7 @@ export async function queryBitableRecord(
 
   if (predicates.length) request = request.or(`and(${predicates.join(',')})`);
 
-  const { data } = checkedDatabaseResult(await request.limit(1));
+  const { data } = await request.limit(1).throwOnError();
 
   if (!Array.isArray(data) || data.length > 1)
     throw new Error('Invalid database query result');

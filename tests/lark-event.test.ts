@@ -187,16 +187,16 @@ test('valid events are dispatched once and retries are acknowledged', async t =>
     calls++;
     assert.equal(data.header.app_id, 'app');
     assert.equal(data.event.file_token, 'base');
-    assert.ok('after_value' in data.event.action_list[0]);
-    assert.deepEqual(data.event.action_list[0].after_value, [
+    assert.ok('after_value' in data.event.action_list![0]);
+    assert.deepEqual(data.event.action_list![0].after_value, [
       { field_id: 'field', field_value: '"value"' },
     ]);
-    assert.deepEqual(Reflect.get(data.event.action_list[0], 'future_field'), {
+    assert.deepEqual(Reflect.get(data.event.action_list![0], 'future_field'), {
       value: 1,
     });
   };
   const body = payload();
-  Object.assign(body.event.action_list[0], { future_field: { value: 1 } });
+  Object.assign(body.event.action_list![0], { future_field: { value: 1 } });
   assert.equal((await run(body)).statusCode, 200);
   assert.equal((await run(body)).statusCode, 200);
   assert.equal(calls, 1);
@@ -224,7 +224,7 @@ test('a concurrent retry waits for the original delivery to finish', async t => 
   assert.equal(calls, 1);
 });
 
-test('invalid tokens, bases, tables and event fields are rejected', async t => {
+test('invalid tokens, bases, tables and event types are rejected', async t => {
   configure(t);
   eventEmitter.emit = async () => assert.fail('Invalid event was dispatched');
   const mutations: ((data: ReturnType<typeof payload>) => void)[] = [
@@ -238,7 +238,7 @@ test('invalid tokens, bases, tables and event fields are rejected', async t => {
     assert.equal((await run(data)).statusCode, 403);
   }
   const invalid = payload();
-  Object.assign(invalid.event.action_list[0], { action: ['record_added'] });
+  invalid.event.file_type = 'file';
   assert.equal((await run(invalid)).statusCode, 400);
 });
 
@@ -293,7 +293,7 @@ test('configured receiver subscribes and dispatches to sync and history', async 
   });
 
   const body = payload();
-  body.event.action_list[0] = {
+  body.event.action_list![0] = {
     action: 'record_deleted',
     record_id: 'record',
     after_value: [],

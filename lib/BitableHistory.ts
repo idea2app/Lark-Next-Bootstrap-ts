@@ -1,50 +1,32 @@
-import { isEqual, isPlainObject, isString } from 'lodash';
+import { isEqual } from 'lodash';
 
 import type {
   EditHistory,
-  EditHistoryAction,
+  EditHistoryEventField,
   EditHistoryField,
-  EditHistoryFilter,
+  EditHistoryQuery,
   NewEditHistory,
 } from '../shared/EditHistory';
-import { isNonEmptyString, type Page } from '../shared/utility';
-import { checkedDatabaseResult, type DatabaseClient } from './DatabaseClient';
+import type { Page } from '../shared/utility';
+import type { VerifiedBitableRecordChangedEvent } from './BitableSync';
+import type { DatabaseClient } from './DatabaseClient';
 
-export type EditHistoryQuery = EditHistoryFilter & { fileToken: string };
-
-function requiredString(value: unknown, name: string): string {
-  if (!isNonEmptyString(value)) throw new TypeError(`Invalid ${name}`);
-
-  return value;
-}
-
-function fieldsOf(value: unknown): EditHistoryField[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) throw new TypeError('Invalid event fields');
-
+function fieldsOf(fields: EditHistoryEventField[] = []) {
   const ids = new Set<string>();
 
-  return value.map(field => {
-    if (!isPlainObject(field)) throw new TypeError('Invalid event field');
-
-    const field_id = requiredString(field.field_id, 'field ID');
-
-    if (ids.has(field_id)) throw new TypeError('Duplicate event field ID');
+  return fields.flatMap(({ field_id, field_name, field_value }) => {
+    if (ids.has(field_id)) return [];
     ids.add(field_id);
 
-    if (field.field_name !== undefined && !isString(field.field_name))
-      throw new TypeError('Invalid field name');
-
-    if ('field_value' in field && !isString(field.field_value))
-      throw new TypeError('Invalid event field value');
-
-    return {
-      field_id,
-      ...(field.field_name !== undefined && { field_name: field.field_name }),
-      ...(isString(field.field_value) && {
-        field_value: JSON.parse(field.field_value),
-      }),
-    };
+    return [
+      {
+        field_id,
+        ...(field_name !== undefined && { field_name }),
+        ...(field_value !== undefined && {
+          field_value: JSON.parse(field_value),
+        }),
+      },
+    ];
   });
 }
 
@@ -66,17 +48,6 @@ function changedFields(before: EditHistoryField[], after: EditHistoryField[]) {
   );
 }
 
-function actionOf(value: unknown): EditHistoryAction {
-  if (
-    value !== 'record_added' &&
-    value !== 'record_edited' &&
-    value !== 'record_deleted'
-  )
-    throw new TypeError('Invalid record action');
-
-  return value;
-}
-
 /**
  * Call only after verifying the configured event token and the file/table
  * allowlist. This function does not authenticate webhook requests.
@@ -87,106 +58,52 @@ function actionOf(value: unknown): EditHistoryAction {
  * errors propagate and no batch is written unless the lookup succeeds.
  */
 export async function handleBitableRecordChanged(
-  payload: unknown,
+  { header, event }: VerifiedBitableRecordChangedEvent,
   insert: (entries: NewEditHistory[]) => Promise<void>,
   lookupFieldNames?: (
     fileToken: string,
     tableId: string,
   ) => ReadonlyMap<string, string> | Promise<ReadonlyMap<string, string>>,
 ): Promise<number> {
-  if (
-    !isPlainObject(payload) ||
-    !isPlainObject(payload.header) ||
-    !isPlainObject(payload.event)
-  )
-    throw new TypeError('Invalid Lark event');
+  const { event_id, app_id, tenant_key, create_time } = header;
+  const {
+    file_token,
+    table_id,
+    revision,
+    operator_id,
+    action_list = [],
+  } = event;
+  const createdAt = Number(create_time);
+  const entries = action_list.flatMap(
+    (
+      { action, record_id, before_value, after_value },
+      eventIndex,
+    ): NewEditHistory[] => {
+      if (!record_id) return [];
 
-  const { header, event } = payload;
-
-  if (
-    header.event_type !== 'drive.file.bitable_record_changed_v1' ||
-    event.file_type !== 'bitable'
-  )
-    throw new TypeError('Invalid Lark event type');
-
-  const eventId = requiredString(header.event_id, 'event ID'),
-    appId = requiredString(header.app_id, 'app ID'),
-    tenantKey = requiredString(header.tenant_key, 'tenant key'),
-    fileToken = requiredString(event.file_token, 'file token'),
-    tableId = requiredString(event.table_id, 'table ID'),
-    rawTime = requiredString(header.create_time, 'event timestamp'),
-    createdAt = Number(rawTime);
-
-  const invalidTimestamp =
-    !/^\d+$/.test(rawTime) ||
-    !Number.isSafeInteger(createdAt) ||
-    createdAt < 1 ||
-    createdAt > 8640000000000000;
-
-  if (invalidTimestamp) throw new TypeError('Invalid event timestamp');
-
-  const { revision, operator_id: operator } = event;
-
-  if (
-    revision !== undefined &&
-    (typeof revision !== 'number' ||
-      !Number.isSafeInteger(revision) ||
-      revision < 0)
-  )
-    throw new TypeError('Invalid revision');
-  if (
-    operator !== undefined &&
-    (!isPlainObject(operator) ||
-      Object.values(operator).some(value => !isString(value)))
-  )
-    throw new TypeError('Invalid operator');
-
-  if (!Array.isArray(event.action_list))
-    throw new TypeError('Invalid action list');
-
-  const parsedOperator = isPlainObject(operator)
-    ? Object.fromEntries(
-        Object.entries(operator).map(([key, value]) => [
-          key,
-          requiredString(value, 'operator ID'),
-        ]),
-      )
-    : null;
-  const entries = event.action_list.flatMap(
-    (item, eventIndex): NewEditHistory[] => {
-      if (!isPlainObject(item)) throw new TypeError('Invalid record action');
-
-      const {
-          action: actionValue,
-          record_id,
-          before_value,
-          after_value,
-        } = item,
-        action = actionOf(actionValue),
-        recordId = requiredString(record_id, 'record ID'),
-        before = fieldsOf(before_value),
+      const before = fieldsOf(before_value),
         after = fieldsOf(after_value),
         changed = changedFields(before, after);
 
       if (!changed.size && action === 'record_edited') return [];
 
-      const entry: NewEditHistory = {
-        eventId,
-        eventIndex,
-        action,
-        appId,
-        tenantKey,
-        fileToken,
-        tableId,
-        recordId,
-        revision: typeof revision === 'number' ? revision : null,
-        operator: parsedOperator,
-        beforeFields: before.filter(field => changed.has(field.field_id)),
-        afterFields: after.filter(field => changed.has(field.field_id)),
-        createdAt,
-      };
-
-      return [entry];
+      return [
+        {
+          eventId: event_id,
+          eventIndex,
+          action,
+          appId: app_id,
+          tenantKey: tenant_key,
+          fileToken: file_token,
+          tableId: table_id,
+          recordId: record_id,
+          revision,
+          operator: operator_id ?? null,
+          beforeFields: before.filter(({ field_id }) => changed.has(field_id)),
+          afterFields: after.filter(({ field_id }) => changed.has(field_id)),
+          createdAt,
+        },
+      ];
     },
   );
 
@@ -197,7 +114,7 @@ export async function handleBitableRecordChanged(
         entry => entry.beforeFields.length || entry.afterFields.length,
       )
     ) {
-      const names = await lookupFieldNames(fileToken, tableId);
+      const names = await lookupFieldNames(file_token, table_id);
 
       for (const entry of entries)
         for (const field of [...entry.beforeFields, ...entry.afterFields]) {
@@ -220,13 +137,14 @@ export class BitableHistory {
   constructor(private readonly database: DatabaseClient) {}
 
   async insert(entries: NewEditHistory[]): Promise<void> {
-    if (!entries.length) return;
-
-    const result = await this.database.from('edit_history').upsert(entries, {
-      onConflict: 'appId,tenantKey,eventId,eventIndex',
-      ignoreDuplicates: true,
-    });
-    checkedDatabaseResult(result);
+    if (entries.length)
+      await this.database
+        .from('edit_history')
+        .upsert(entries, {
+          onConflict: 'appId,tenantKey,eventId,eventIndex',
+          ignoreDuplicates: true,
+        })
+        .throwOnError();
   }
 
   async query({
@@ -238,16 +156,6 @@ export class BitableHistory {
     pageIndex = 1,
     pageSize = 20,
   }: EditHistoryQuery): Promise<Page<EditHistory>> {
-    const invalidPagination =
-      !Number.isSafeInteger(pageIndex) ||
-      pageIndex < 1 ||
-      !Number.isSafeInteger(pageSize) ||
-      pageSize < 1 ||
-      pageSize > 100 ||
-      !Number.isSafeInteger(pageIndex * pageSize - 1);
-
-    if (invalidPagination) throw new TypeError('Invalid edit history query');
-
     let query = this.database
       .from('edit_history')
       .select('*', { count: 'exact' })
@@ -260,13 +168,13 @@ export class BitableHistory {
 
     const offset = (pageIndex - 1) * pageSize,
       end = offset + pageSize - 1;
-    const result = await query
+    const { data, count } = await query
       .order('createdAt', { ascending: false })
       .order('eventId', { ascending: false })
       .order('eventIndex', { ascending: false })
       .order('id', { ascending: false })
-      .range(offset, end);
-    const { data, count } = checkedDatabaseResult(result);
+      .range(offset, end)
+      .throwOnError();
 
     if (!Array.isArray(data) || count === null || !Number.isSafeInteger(count))
       throw new Error('Invalid edit history database response');

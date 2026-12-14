@@ -288,6 +288,28 @@ test('database Koa routes preserve authorized list and record queries', async ()
     assert.equal(list.statusCode, 200);
     assert.deepEqual(list.body, { pageData: [], totalCount: 0 });
     assert.equal(requests[0].searchParams.get('offset'), '5');
+
+    const invalidPage = await requestAPI(
+      databaseHandler,
+      '/api/database/table1?page=not-a-number',
+      { headers },
+    );
+    assert.equal(invalidPage.statusCode, 400);
+
+    const invalidFilter = await requestAPI(
+      databaseHandler,
+      '/api/database/table1?filter=%7B%22invalid%22%3A%7B%7D%7D',
+      { headers },
+    );
+    assert.equal(invalidFilter.statusCode, 400);
+
+    const malformedFilter = await requestAPI(
+      databaseHandler,
+      '/api/database/table1?filter=%7B',
+      { headers },
+    );
+    assert.equal(malformedFilter.statusCode, 400);
+    assert.equal(requests.length, 2);
     assert.equal(record.statusCode, 200);
     assert.equal(record.body.id, 'record');
     assert.equal(requests[1].searchParams.get('record_id'), 'eq.record');

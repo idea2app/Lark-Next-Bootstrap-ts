@@ -51,15 +51,15 @@ export function DatabaseTable<D extends DataObject>() {
     }
 
     override loadPage = async (
-      pageIndex: number,
-      pageSize: number,
+      page: number,
+      size: number,
       filter: Filter<D>,
     ): Promise<Page<D>> => {
       const { pageData, totalCount } = await this.queryDatabase({
         filter: this.databaseFilter(filter),
         sort: this.sort,
-        page: pageIndex,
-        size: pageSize,
+        page,
+        size,
       });
 
       return {

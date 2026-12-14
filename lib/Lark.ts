@@ -5,12 +5,13 @@ import { marked } from 'marked';
 import {
   type BiDataQueryOptions,
   BiDataTable,
+  createPageStream,
   LarkApp,
   type LarkData,
   normalizeTextArray,
   type TableCellText,
 } from 'mobx-lark';
-import type { DataObject } from 'mobx-restful';
+import type { DataObject, RESTClient } from 'mobx-restful';
 import { oauth2Signer } from 'next-ssr-middleware';
 import { fetch } from 'undici';
 import { buildURLData } from 'web-utility';
@@ -19,6 +20,25 @@ import { LarkAppMeta } from '../models/configuration';
 import { logFailure } from '../shared/utility';
 
 export const lark = new LarkApp(LarkAppMeta);
+
+export async function getBitableFieldNames(
+  client: RESTClient,
+  fileToken: string,
+  tableId: string,
+): Promise<ReadonlyMap<string, string>> {
+  const fields = createPageStream<Record<'field_id' | 'field_name', string>>(
+      client,
+      `bitable/v1/apps/${fileToken}/tables/${tableId}/fields`,
+      () => {},
+    ),
+    names = new Map<string, string>();
+
+  for await (const { field_id, field_name } of fields)
+    if (field_id && field_name && !names.has(field_id))
+      names.set(field_id, field_name);
+
+  return names;
+}
 
 export class LarkRecordModel extends BiDataTable<DataObject>() {
   queryOptions: BiDataQueryOptions = {
